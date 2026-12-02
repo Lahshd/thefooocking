@@ -55,20 +55,25 @@ struct SGDSPEngine {
     pthread_mutex_t lock;             // held by every setter, only ever tried by the render thread
     atomic_uint_fast64_t rateBits;
     atomic_bool restart;
+    atomic_bool pan8DEnabled;
+    atomic_bool pan8DAutomated;
+    atomic_uint_fast32_t pan8DTargetBits;
+    atomic_uint_fast32_t pan8DSpeedBits;
+    atomic_uint_fast32_t pan8DDepthBits;
+    atomic_int pan8DPattern;
     double rate, releaseMS;           // the config side's
-
     // Under the lock.
     Effect effects[SlotCount];
     float gainTarget, threshold, release;
     float gain, limiter;              // the gain reached and the limiter's own, as the last block left them
-
     // The render thread's alone.
+    float pan8DCurrent;
+    double pan8DPhase;
     uint32_t fill;                    // frames in the block being gathered
     uint64_t written, read;           // frames into and out of the ring, the written ones a block ahead
     float blockLeft[kSGDSPEngineBlock], blockRight[kSGDSPEngineBlock];
     float fromLeft[kSGDSPEngineBlock], fromRight[kSGDSPEngineBlock];
     float ringLeft[kRing], ringRight[kRing];
-
     atomic_uint_fast64_t blocks, dry, faults;
     atomic_uint_fast64_t averageBits, peakNanos;
 };
@@ -80,7 +85,9 @@ static void startOnce(void) {
     mach_timebase_info_data_t timebase;
     mach_timebase_info(&timebase);
     sg_nanosPerTick = (double)timebase.numer / timebase.denom;
-    for (int i = 0; i < kSGDSPEngineBlock; i++) sg_ramp[i] = (float)(0.5 - 0.5 * cos(M_PI * (i + 1) / kSGDSPEngineBlock));
+    for (int i = 0; i < kSGDSPEngineBlock; i++) {
+        sg_ramp[i] = (float)(0.5 - 0.5 * cos(M_PI * (i + 1) / kSGDSPEngineBlock));
+    }
 }
 
 static void storeDouble(atomic_uint_fast64_t *slot, double value) {
@@ -94,6 +101,40 @@ static double loadDouble(const atomic_uint_fast64_t *slot) {
     double value;
     memcpy(&value, &bits, sizeof value);
     return value;
+}
+
+static void storeFloat(atomic_uint_fast32_t *slot, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    atomic_store_explicit(slot, bits, memory_order_relaxed);
+}
+
+static float loadFloat(const atomic_uint_fast32_t *slot) {
+    uint32_t bits = atomic_load_explicit((atomic_uint_fast32_t *)slot, memory_order_relaxed);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static float clampPan(float pan) {
+    if (isnan(pan) || isinf(pan)) return 0.0f;
+    if (pan < -1.0f) return -1.0f;
+    if (pan > 1.0f) return 1.0f;
+    return pan;
+}
+
+static float clampUnit01(float v) {
+    if (isnan(v) || isinf(v)) return 0.75f;
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static float clampSpeedHz(float hz) {
+    if (isnan(hz) || isinf(hz)) return 0.25f;
+    if (hz < 0.01f) return 0.01f;
+    if (hz > 5.0f) return 5.0f;
+    return hz;
 }
 
 static void copyError(char *error, size_t errorSize, const char *text) {
@@ -111,6 +152,8 @@ static void startOver(SGDSPEngine *engine) {
     engine->fill = 0;
     engine->read = 0;
     engine->written = kSGDSPEngineBlock;
+    engine->pan8DCurrent = 0.0f;
+    engine->pan8DPhase = 0.0;
     memset(engine->ringLeft, 0, kSGDSPEngineBlock * sizeof(float));
     memset(engine->ringRight, 0, kSGDSPEngineBlock * sizeof(float));
 }
@@ -126,6 +169,14 @@ SGDSPEngine *SGDSPEngineCreate(double sampleRate) {
     }
     engine->rate = sampleRate;
     storeDouble(&engine->rateBits, sampleRate);
+    atomic_store_explicit(&engine->pan8DEnabled, false, memory_order_relaxed);
+    atomic_store_explicit(&engine->pan8DAutomated, false, memory_order_relaxed);
+    storeFloat(&engine->pan8DTargetBits, 0.0f);
+    storeFloat(&engine->pan8DSpeedBits, 0.25f);
+    storeFloat(&engine->pan8DDepthBits, 0.75f);
+    atomic_store_explicit(&engine->pan8DPattern, SGDSP8DPatternCircularOrbit, memory_order_relaxed);
+    engine->pan8DCurrent = 0.0f;
+    engine->pan8DPhase = 0.0;
     engine->gain = engine->gainTarget = engine->limiter = 1;
     SGDSPEngineSetOutput(engine, 0, -0.1, 60);
     startOver(engine);
@@ -171,6 +222,9 @@ void SGDSPEngineSetSampleRate(SGDSPEngine *engine, double sampleRate) {
 }
 
 void SGDSPEngineReset(SGDSPEngine *engine) {
+    atomic_store_explicit(&engine->pan8DEnabled, false, memory_order_relaxed);
+    atomic_store_explicit(&engine->pan8DAutomated, false, memory_order_relaxed);
+    storeFloat(&engine->pan8DTargetBits, 0.0f);
     dropAll(engine, engine->rate);
 }
 
@@ -211,7 +265,82 @@ static void crossfade(SGDSPEngine *engine, Slot slot, float *left, float *right)
     effect->fade = false;
 }
 
-static void output(SGDSPEngine *engine, float *left, float *right) {
+// Constant-power-like left/right balance with mild floor so the opposite ear still feels spatial depth.
+static void panGainsForValue(float pan, float *outLeft, float *outRight) {
+    float p = clampPan(pan);
+    float angle = (p + 1.0f) * (float)(M_PI * 0.25); // 0 (left) .. pi/2 (right)
+    float lg = cosf(angle);
+    float rg = sinf(angle);
+    // Slight floor keeps the far channel from going completely dead/harsh.
+    *outLeft = 0.25f + 0.75f * lg;
+    *outRight = 0.25f + 0.75f * rg;
+}
+
+static float evaluate8DWave(double phase, float depth, int pattern) {
+    float d = clampUnit01(depth);
+    switch (pattern) {
+        case SGDSP8DPatternPendulumSweep:
+            return d * sinf((float)(phase * 2.0 * M_PI));
+        case SGDSP8DPatternWideStage: {
+            float s = sinf((float)(phase * 2.0 * M_PI));
+            float shaped = copysignf(powf(fabsf(s), 0.72f), s);
+            return clampPan(shaped * (d * 1.15f));
+        }
+        case SGDSP8DPatternCircularOrbit:
+        default:
+            return d * cosf((float)(phase * 2.0 * M_PI));
+    }
+}
+
+static void apply8DPanBlock(SGDSPEngine *engine, float *left, float *right) {
+    bool panOn = atomic_load_explicit(&engine->pan8DEnabled, memory_order_relaxed);
+    bool automated = atomic_load_explicit(&engine->pan8DAutomated, memory_order_relaxed);
+    float startPan = engine->pan8DCurrent;
+
+    if (!panOn && fabsf(startPan) < 0.0005f) {
+        engine->pan8DCurrent = 0.0f;
+        return;
+    }
+
+    if (automated) {
+        double rate = engine->rate > 0 ? engine->rate : 48000.0;
+        double speedHz = (double)clampSpeedHz(loadFloat(&engine->pan8DSpeedBits));
+        float depth = clampUnit01(loadFloat(&engine->pan8DDepthBits));
+        int pattern = atomic_load_explicit(&engine->pan8DPattern, memory_order_relaxed);
+        double phaseStep = (speedHz * (panOn ? 1.0 : 0.0)) / rate;
+        double phase = engine->pan8DPhase;
+
+        for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) {
+            float target = panOn ? evaluate8DWave(phase, depth, pattern) : 0.0f;
+            startPan += (target - startPan) * 0.015f;
+            float lg = 1.0f, rg = 1.0f;
+            panGainsForValue(startPan, &lg, &rg);
+            left[i] *= lg;
+            right[i] *= rg;
+            phase += phaseStep;
+            if (phase >= 1.0) phase -= floor(phase);
+        }
+        engine->pan8DPhase = phase;
+        engine->pan8DCurrent = startPan;
+        return;
+    }
+
+    float targetPan = panOn ? clampPan(loadFloat(&engine->pan8DTargetBits)) : 0.0f;
+    float step = (targetPan - startPan) / (float)kSGDSPEngineBlock;
+    for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) {
+        float p = startPan + step * (float)(i + 1);
+        float lg = 1.0f, rg = 1.0f;
+        panGainsForValue(p, &lg, &rg);
+        left[i] *= lg;
+        right[i] *= rg;
+    }
+    engine->pan8DCurrent = targetPan;
+}
+
+static void output(SGDSPEngine *engine, float *left, float *right, bool panActive) {
+    if (panActive) {
+        apply8DPanBlock(engine, left, right);
+    }
     float from = engine->gain, to = engine->gainTarget, step = (to - from) / kSGDSPEngineBlock;
     float threshold = engine->threshold, release = engine->release, limiter = engine->limiter;
     for (uint32_t i = 0; i < kSGDSPEngineBlock; i++) {
@@ -237,8 +366,10 @@ static bool process(SGDSPEngine *engine, float *left, float *right) {
         else continue;
         active = true;
     }
-    active = active || engine->gain != 1 || engine->gainTarget != 1 || engine->limiter != 1;
-    if (active) output(engine, left, right);
+    bool panOn = atomic_load_explicit(&engine->pan8DEnabled, memory_order_relaxed);
+    bool panActive = panOn || fabsf(engine->pan8DCurrent) >= 0.0005f;
+    active = active || panActive || engine->gain != 1 || engine->gainTarget != 1 || engine->limiter != 1;
+    if (active) output(engine, left, right, panActive);
     return active;
 }
 
@@ -263,6 +394,7 @@ static void runBlock(SGDSPEngine *engine) {
         if (active && !allFinite(left, right)) {
             memset(left, 0, sizeof engine->blockLeft);
             memset(right, 0, sizeof engine->blockRight);
+            engine->pan8DCurrent = 0.0f;
             atomic_fetch_add_explicit(&engine->faults, 1, memory_order_relaxed);
         }
     }
@@ -270,6 +402,7 @@ static void runBlock(SGDSPEngine *engine) {
 }
 
 void SGDSPEngineProcess(SGDSPEngine *engine, float *left, float *right, uint32_t frames) {
+    if (!engine || !left || !right || frames == 0) return;
     if (atomic_exchange_explicit(&engine->restart, false, memory_order_acquire)) startOver(engine);
     uint32_t in = 0, out = 0;
     while (in < frames) {
@@ -296,24 +429,43 @@ void SGDSPEngineProcess(SGDSPEngine *engine, float *left, float *right, uint32_t
 }
 
 void SGDSPEngineRestart(SGDSPEngine *engine) {
+    if (!engine) return;
     atomic_store_explicit(&engine->restart, true, memory_order_release);
 }
 
 SGDSPEngineStats SGDSPEngineReadStats(SGDSPEngine *engine, bool takePeak) {
-    SGDSPEngineStats stats = {
-        .blocks = atomic_load_explicit(&engine->blocks, memory_order_relaxed),
-        .dry = atomic_load_explicit(&engine->dry, memory_order_relaxed),
-        .faults = atomic_load_explicit(&engine->faults, memory_order_relaxed),
-        .averageMS = loadDouble(&engine->averageBits) / 1e6,
-        .peakMS = (takePeak ? atomic_exchange_explicit(&engine->peakNanos, 0, memory_order_relaxed)
-                            : atomic_load_explicit(&engine->peakNanos, memory_order_relaxed)) / 1e6,
-    };
-    double blockMS = kSGDSPEngineBlock / SGDSPEngineSampleRate(engine) * 1000;
-    stats.load = stats.averageMS / blockMS;
+    SGDSPEngineStats stats = {0};
+    if (!engine) return stats;
+    stats.blocks = atomic_load_explicit(&engine->blocks, memory_order_relaxed);
+    stats.dry = atomic_load_explicit(&engine->dry, memory_order_relaxed);
+    stats.faults = atomic_load_explicit(&engine->faults, memory_order_relaxed);
+    stats.averageMS = loadDouble(&engine->averageBits) / 1e6;
+    stats.peakMS = (takePeak ? atomic_exchange_explicit(&engine->peakNanos, 0, memory_order_relaxed)
+                           : atomic_load_explicit(&engine->peakNanos, memory_order_relaxed)) / 1e6;
+    double sampleRate = SGDSPEngineSampleRate(engine);
+    double blockMS = sampleRate > 0 ? (kSGDSPEngineBlock / sampleRate * 1000.0) : 0.0;
+    stats.load = blockMS > 0 ? (stats.averageMS / blockMS) : 0.0;
     return stats;
 }
 
 #pragma mark - setting the effects
+
+void SGDSPEngineSet8DPan(SGDSPEngine *engine, bool enabled, float pan) {
+    if (!engine) return;
+    float clamped = enabled ? clampPan(pan) : 0.0f;
+    atomic_store_explicit(&engine->pan8DAutomated, false, memory_order_relaxed);
+    storeFloat(&engine->pan8DTargetBits, clamped);
+    atomic_store_explicit(&engine->pan8DEnabled, enabled, memory_order_release);
+}
+
+void SGDSPEngineSet8DConfig(SGDSPEngine *engine, bool enabled, double speedHz, double depth, int pattern) {
+    if (!engine) return;
+    storeFloat(&engine->pan8DSpeedBits, clampSpeedHz((float)speedHz));
+    storeFloat(&engine->pan8DDepthBits, clampUnit01((float)depth));
+    atomic_store_explicit(&engine->pan8DPattern, pattern, memory_order_relaxed);
+    atomic_store_explicit(&engine->pan8DAutomated, enabled, memory_order_relaxed);
+    atomic_store_explicit(&engine->pan8DEnabled, enabled, memory_order_release);
+}
 
 static void install(SGDSPEngine *engine, Slot slot, void *state) {
     Effect *effect = &engine->effects[slot];
@@ -345,6 +497,7 @@ static void done(SGDSPEngine *engine) {
 }
 
 void SGDSPEngineSetOutput(SGDSPEngine *engine, double postGainDB, double limiterThresholdDB, double limiterReleaseMS) {
+    if (!engine) return;
     engine->releaseMS = fmax(limiterReleaseMS, 0.1);
     pthread_mutex_lock(&engine->lock);
     engine->gainTarget = (float)pow(10, postGainDB / 20);
@@ -354,6 +507,7 @@ void SGDSPEngineSetOutput(SGDSPEngine *engine, double postGainDB, double limiter
 }
 
 void SGDSPEngineSetCompander(SGDSPEngine *engine, bool on, double timeConstant, const double frequencies[7], const double gains[7]) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotCompander, NULL);
         return;
@@ -368,6 +522,7 @@ void SGDSPEngineSetCompander(SGDSPEngine *engine, bool on, double timeConstant, 
 }
 
 void SGDSPEngineSetBassBoost(SGDSPEngine *engine, bool on, double maxGainDB) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotBass, NULL);
         return;
@@ -382,6 +537,7 @@ void SGDSPEngineSetBassBoost(SGDSPEngine *engine, bool on, double maxGainDB) {
 }
 
 void SGDSPEngineSetEqualizer(SGDSPEngine *engine, bool on, const double frequencies[15], const double gains[15]) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotEqualizer, NULL);
         return;
@@ -398,6 +554,7 @@ void SGDSPEngineSetEqualizer(SGDSPEngine *engine, bool on, const double frequenc
 }
 
 void SGDSPEngineSetReverb(SGDSPEngine *engine, bool on, int preset, double amount) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotReverb, NULL);
         return;
@@ -412,6 +569,7 @@ void SGDSPEngineSetReverb(SGDSPEngine *engine, bool on, int preset, double amoun
 }
 
 void SGDSPEngineSetStereoWide(SGDSPEngine *engine, bool on, double levelPercent) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotWide, NULL);
         return;
@@ -426,6 +584,7 @@ void SGDSPEngineSetStereoWide(SGDSPEngine *engine, bool on, double levelPercent)
 }
 
 void SGDSPEngineSetCrossfeed(SGDSPEngine *engine, bool on, int preset) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotCrossfeed, NULL);
         return;
@@ -440,6 +599,7 @@ void SGDSPEngineSetCrossfeed(SGDSPEngine *engine, bool on, int preset) {
 }
 
 void SGDSPEngineSetTube(SGDSPEngine *engine, bool on, double driveDB) {
+    if (!engine) return;
     if (!on) {
         install(engine, SlotTube, NULL);
         return;
@@ -456,6 +616,7 @@ void SGDSPEngineSetTube(SGDSPEngine *engine, bool on, double driveDB) {
 #pragma mark - effects that read something
 
 bool SGDSPEngineSetGraphicEq(SGDSPEngine *engine, bool on, const char *nodes, char *error, size_t errorSize) {
+    if (!engine) return false;
     if (!on) {
         install(engine, SlotGraphicEq, NULL);
         return true;
@@ -478,6 +639,7 @@ bool SGDSPEngineSetGraphicEq(SGDSPEngine *engine, bool on, const char *nodes, ch
 }
 
 bool SGDSPEngineSetConvolver(SGDSPEngine *engine, bool on, const char *path, int mode, char *error, size_t errorSize) {
+    if (!engine) return false;
     if (!on) {
         install(engine, SlotConvolver, NULL);
         return true;
@@ -496,6 +658,7 @@ bool SGDSPEngineSetConvolver(SGDSPEngine *engine, bool on, const char *path, int
 }
 
 bool SGDSPEngineSetDDC(SGDSPEngine *engine, bool on, const char *text, char *error, size_t errorSize) {
+    if (!engine) return false;
     if (!on) {
         install(engine, SlotDDC, NULL);
         return true;
@@ -516,6 +679,7 @@ bool SGDSPEngineSetDDC(SGDSPEngine *engine, bool on, const char *text, char *err
 }
 
 bool SGDSPEngineSetLiveprog(SGDSPEngine *engine, bool on, const char *script, char *error, size_t errorSize) {
+    if (!engine) return false;
     SGDSPLiveprog *liveprog = on ? SGDSPLiveprogCreate(script, engine->rate, error, errorSize) : NULL;
     install(engine, SlotLiveprog, liveprog);
     return !on || liveprog;

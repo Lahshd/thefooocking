@@ -6,6 +6,12 @@ enum { kSGDSPEngineBlock = 1024 };
 
 typedef struct SGDSPEngine SGDSPEngine;
 
+typedef enum {
+    SGDSP8DPatternCircularOrbit = 0,
+    SGDSP8DPatternPendulumSweep = 1,
+    SGDSP8DPatternWideStage = 2,
+} SGDSP8DPattern;
+
 // Stereo at `sampleRate`, every effect off, output gain 0 dB. NULL when out of memory.
 SGDSPEngine *SGDSPEngineCreate(double sampleRate);
 // Only once nothing renders through it.
@@ -23,6 +29,10 @@ void SGDSPEngineCollect(SGDSPEngine *engine);
 #pragma mark - effects, the config side
 
 void SGDSPEngineSetOutput(SGDSPEngine *engine, double postGainDB, double limiterThresholdDB, double limiterReleaseMS);
+// pan: -1.0 (full left) to +1.0 (full right), 0.0 center. Safe to call frequently from main/UI thread.
+void SGDSPEngineSet8DPan(SGDSPEngine *engine, bool enabled, float pan);
+// speedHz: rotation/sweep rate in Hz; depth: 0.0 ... 1.0; pattern: SGDSP8DPattern. Safe from any thread.
+void SGDSPEngineSet8DConfig(SGDSPEngine *engine, bool enabled, double speedHz, double depth, int pattern);
 // gains: each band's -1 ... 1 at `frequencies` (SGDSPEffects.h, the compander).
 void SGDSPEngineSetCompander(SGDSPEngine *engine, bool on, double timeConstant, const double frequencies[7], const double gains[7]);
 void SGDSPEngineSetBassBoost(SGDSPEngine *engine, bool on, double maxGainDB);

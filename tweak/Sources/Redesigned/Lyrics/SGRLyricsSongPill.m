@@ -128,11 +128,11 @@ static const NSInteger kMostResults = 6;
     _field.returnKeyType = UIReturnKeySearch;
     _field.autocorrectionType = UITextAutocorrectionTypeNo;
     _field.clearButtonMode = UITextFieldViewModeWhileEditing;
-    UIImageView *glass = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"magnifyingglass"]];
-    glass.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
-    glass.frame = CGRectMake(0, 0, 28, 20);
-    glass.contentMode = UIViewContentModeCenter;
-    _field.leftView = glass;
+    UIImageView *glassIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"magnifyingglass"]];
+    glassIcon.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
+    glassIcon.frame = CGRectMake(0, 0, 28, 20);
+    glassIcon.contentMode = UIViewContentModeCenter;
+    _field.leftView = glassIcon;
     _field.leftViewMode = UITextFieldViewModeAlways;
     _field.delegate = self;
     [_field addTarget:self action:@selector(typed) forControlEvents:UIControlEventEditingChanged];
@@ -148,6 +148,17 @@ static const NSInteger kMostResults = 6;
     _play.frame = CGRectMake(8, 0, h, h);
     _field.frame = CGRectMake(h + 4, 0, self.bounds.size.width - h - 16, h);
     _results.frame = self.resultsHost.bounds;
+}
+
+// NEW: Cleanup to prevent background tasks and floating views
+- (void)willMoveToWindow:(UIWindow *)newWindow {
+    [super willMoveToWindow:newWindow];
+    if (newWindow == nil) {
+        [_task cancel];
+        [_results removeFromSuperview];
+        _results = nil;
+        [_field resignFirstResponder];
+    }
 }
 
 - (void)showPlayIcon {

@@ -5,6 +5,37 @@
 
 static char kGlassKey, kCloseKey, kMoreKey, kPillKey, kPillViewKey;
 
+static BOOL isStrayPlayingSongText(NSString *text) {
+    return [text isEqualToString:@"Playing Song"];
+}
+
+static void hideLabelAndPill(UILabel *label) {
+    if (!label) return;
+    UIView *box = objc_getAssociatedObject(label, &kPillViewKey);
+    if (box) {
+        box.hidden = YES;
+        box.alpha = 0;
+        box.userInteractionEnabled = NO;
+        box.accessibilityElementsHidden = YES;
+    }
+    label.text = @"";
+    label.attributedText = nil;
+    label.hidden = YES;
+    label.alpha = 0;
+    label.accessibilityElementsHidden = YES;
+}
+
+static void hideStrayPlayingSongLabels(UIView *host) {
+    if (!host) return;
+    SGForEachView(host, ^(UIView *view) {
+        if (![view isKindOfClass:UILabel.class]) return;
+        UILabel *label = (UILabel *)view;
+        if (isStrayPlayingSongText(label.text)) {
+            hideLabelAndPill(label);
+        }
+    });
+}
+
 static void glassInside(UIViewController *unit, NSArray<NSString *> *identifiers, const void **findKeys) {
     UIView *host = unit.viewIfLoaded;
     if (!host) return;
@@ -37,7 +68,6 @@ static void glassInside(UIViewController *unit, NSArray<NSString *> *identifiers
     }
 }
 
-
 // The header's context line ("Playing from ...") on a glass pill of its own, so it reads over any cover, the
 // sharp artwork of the fill background included. The pill is a passthrough view under the label, sized to
 // the text, so Spotify's label keeps its layout and its taps.
@@ -49,6 +79,7 @@ static UILabel *contextLabelIn(UIView *host) {
         if (found || ![view isKindOfClass:UILabel.class]) return;
         UILabel *label = (UILabel *)view;
         if (label.hidden || label.alpha < 0.01 || !label.text.length || label.bounds.size.width < 60) return;
+        if (isStrayPlayingSongText(label.text)) return;
         found = label;
     });
     return found;
@@ -57,6 +88,7 @@ static UILabel *contextLabelIn(UIView *host) {
 static void pillBehindContext(UIViewController *unit) {
     UIView *host = unit.viewIfLoaded;
     if (!host) return;
+    hideStrayPlayingSongLabels(host);
     UILabel *label = contextLabelIn(host);
     UIView *box = label ? objc_getAssociatedObject(label, &kPillViewKey) : nil;
     if (!label || !label.superview) {

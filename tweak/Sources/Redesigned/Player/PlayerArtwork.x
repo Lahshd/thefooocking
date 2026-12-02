@@ -18,7 +18,10 @@
 #import "Shared/Haptics/Haptics.h"
 #import "Shared/LocalFiles/LocalFiles.h"
 #import "Shared/Player/SpeedPitch.h"
+#import "Shared/SGRLocalCanvasStore.h"
+#import "PlayerLocalCanvas.h"
 #import "Player.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 static const CGFloat kPausedScale = 0.84;
@@ -26,7 +29,7 @@ static const CGFloat kPausedScale = 0.84;
 // the cover is the player's too; a smaller one is another preview, not ours.
 static const CGFloat kCoverMinWidth = 200;
 
-static char kPlateKey, kCustomCoverOfficialImageKey;
+static char kPlateKey, kCustomCoverOfficialImageKey, kLocalCanvasKey;
 static NSHashTable<UIView *> *sg_tilts;
 // The cover of each tilt view once found. A frame Spotify sets on a scaled view becomes its scaled
 // size, leaving bounds that no longer match the tilt view's, so the cover is not looked for by size again.
@@ -69,6 +72,78 @@ static void scaleCover(UIView *tilt, CGFloat scale) {
     CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
     cover.transform = transform;
     plate.transform = transform;
+}
+
+static NSURL *currentLocalCanvasVideoURL(void) {
+    SPTPlayerTrack *track = SGPlayerState().track;
+    if (!track) return nil;
+
+    NSString *uri = SGURIString(track.URI);
+    NSDictionary *metadata = [track respondsToSelector:@selector(metadata)] ? track.metadata : nil;
+
+    BOOL isLocal = [uri hasPrefix:@"spotify:local:"] || [uri hasPrefix:@"file://"];
+    if (!isLocal && [metadata isKindOfClass:NSDictionary.class]) {
+        NSString *localFlag = [metadata[@"is_local"] isKindOfClass:NSString.class] ? metadata[@"is_local"] : nil;
+        if ([localFlag isEqualToString:@"true"] || [localFlag isEqualToString:@"1"]) {
+            isLocal = YES;
+        }
+    }
+    if (!isLocal) return nil;
+
+    NSString *title = nil;
+    if ([metadata isKindOfClass:NSDictionary.class] && [metadata[@"title"] isKindOfClass:NSString.class]) {
+        title = metadata[@"title"];
+    }
+    if (!title.length && [track respondsToSelector:@selector(name)]) {
+        id nameValue = ((id (*)(id, SEL))objc_msgSend)(track, @selector(name));
+        if ([nameValue isKindOfClass:NSString.class]) title = nameValue;
+    }
+
+    NSString *artist = nil;
+    if ([metadata[@"artist_name"] isKindOfClass:NSString.class]) {
+        artist = metadata[@"artist_name"];
+    } else if ([track respondsToSelector:@selector(artistName)]) {
+        id artistValue = ((id (*)(id, SEL))objc_msgSend)(track, @selector(artistName));
+        if ([artistValue isKindOfClass:NSString.class]) artist = artistValue;
+    }
+
+    NSString *album = [metadata[@"album_title"] isKindOfClass:NSString.class] ? metadata[@"album_title"] : nil;
+
+    long long durationMs = 0;
+    if ([metadata[@"duration"] respondsToSelector:@selector(longLongValue)]) {
+        durationMs = [metadata[@"duration"] longLongValue];
+    }
+
+    NSString *trackKey = [[SGRLocalCanvasStore sharedStore] trackKeyForTitle:title
+                                                                   artist:artist
+                                                                    album:album
+                                                           durationMillis:durationMs
+                                                              isLocalFile:isLocal];
+    if (!trackKey.length) return nil;
+    return [[SGRLocalCanvasStore sharedStore] videoURLForTrackKey:trackKey];
+}
+
+static void syncLocalCanvasOnCover(UIView *cover, CGFloat cornerRadius) {
+    if (!cover) return;
+    NSURL *videoURL = currentLocalCanvasVideoURL();
+    SGRLocalCanvasPlayerController *controller = objc_getAssociatedObject(cover, &kLocalCanvasKey);
+    if (!controller && videoURL != nil) {
+        controller = [[SGRLocalCanvasPlayerController alloc] initWithContainerView:cover];
+        objc_setAssociatedObject(cover, &kLocalCanvasKey, controller, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!controller) return;
+    [controller layoutInContainerBounds:cover.bounds cornerRadius:cornerRadius];
+    [controller updateWithVideoURL:videoURL active:(videoURL != nil)];
+    if (videoURL != nil && SGPlayerState().isPaused) {
+        [controller pause];
+    }
+}
+
+static void syncAllLocalCanvases(void) {
+    for (UIView *tilt in sg_tilts.allObjects) {
+        UIView *cover = coverIn(tilt);
+        if (cover) syncLocalCanvasOnCover(cover, SGRRadiusArtwork);
+    }
 }
 
 #pragma mark - where the cover is
@@ -280,6 +355,7 @@ static void watchHold(UIView *tilt) {
     plate.center = cover.center;
     // The same value an animation in flight is heading to, so a layout pass never cuts one short.
     scaleCover(tilt, currentScale());
+    syncLocalCanvasOnCover(cover, SGRRadiusArtwork);
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{ SGLog(@"redesign player: cover %@ rounded %.0f with a shadow plate, scale %.2f", NSStringFromClass(cover.class), SGRRadiusArtwork, currentScale()); });
@@ -417,7 +493,6 @@ static void enforceCustomCoverInTilt(UIView *tilt) {
 }
 %end
 
-
 @interface SGRPlayerArtworkWatcher : NSObject <SGPlayerStateObserver>
 @end
 
@@ -433,9 +508,13 @@ static void enforceCustomCoverInTilt(UIView *tilt) {
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
     NSInteger paused = state.isPaused ? 1 : 0;
-    if (paused == _paused) return;
+    if (paused == _paused) {
+        syncAllLocalCanvases();
+        return;
+    }
     _paused = paused;
     scaleEveryCover(YES);
+    syncAllLocalCanvases();
     static NSUInteger logged;
     if (logged++ < 3) SGLog(@"redesign player: state paused=%d loading=%d, %lu covers scaled", state.isPaused, state.isLoading, (unsigned long)sg_tilts.count);
 }
@@ -451,6 +530,7 @@ static SGRPlayerArtworkWatcher *sg_artworkWatcher;
     sg_covers = [NSMapTable weakToWeakObjectsMapTable];
     sg_artworkWatcher = [SGRPlayerArtworkWatcher new];
     SGAddPlayerStateObserver(sg_artworkWatcher);
+    SGRRegisterLocalCanvasSyncHandler(^{ syncAllLocalCanvases(); });
     SGRequireClasses(@[
         @"_TtC35CreativeWorkCommons_CoverArtTiltKit16CoverArtTiltView",
         @"_TtC28NowPlaying_ContentLayersImpl16CoverArtCellImpl",

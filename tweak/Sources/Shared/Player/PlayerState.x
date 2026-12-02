@@ -11,7 +11,7 @@ NSString *SGURIString(id uri) {
 static NSHashTable<id<SGPlayerStateObserver>> *sg_stateObservers;
 static SPTPlayerState *sg_playerState;
 static NSString *sg_stateKey;
-// Set once the now playing platform has reported; the mod's own observer on the player stands down.
+// Keep platform as primary, but allow player fallback if platform hasn't updated yet or reports nil.
 static BOOL sg_platformReported = NO;
 
 void SGAddPlayerStateObserver(id<SGPlayerStateObserver> observer) {
@@ -31,24 +31,39 @@ static NSString *keyOf(SPTPlayerState *state) {
     NSDictionary *metadata = [state.track.metadata isKindOfClass:NSDictionary.class] ? state.track.metadata : nil;
     NSString *canvas = [metadata[@"canvas.url"] isKindOfClass:NSString.class] ? metadata[@"canvas.url"] : @"";
     NSString *kind = [metadata[@"canvas.type"] isKindOfClass:NSString.class] ? metadata[@"canvas.type"] : @"";
-    return [NSString stringWithFormat:@"%@|%@|%d%d%d%d|%@|%@", SGURIString(state.track.URI), SGURIString(state.contextURI),
-            state.isPaused, state.isPlaying, [state respondsToSelector:@selector(isLoading)] && state.isLoading, shuffling,
-            canvas, kind];
+    return [NSString stringWithFormat:@"%@|%@|%d%d%d%d|%@|%@",
+            SGURIString(state.track.URI),
+            SGURIString(state.contextURI),
+            state.isPaused,
+            state.isPlaying,
+            [state respondsToSelector:@selector(isLoading)] && state.isLoading,
+            shuffling,
+            canvas,
+            kind];
 }
 
 static void publish(SPTPlayerState *state) {
-    sg_playerState = state;
+    if (!state) return;
     NSString *key = keyOf(state);
-    if ([key isEqualToString:sg_stateKey]) return;
+    BOOL changed = ![key isEqualToString:sg_stateKey];
+    sg_playerState = state;
+    if (!changed) return;
     sg_stateKey = key;
-    for (id<SGPlayerStateObserver> observer in sg_stateObservers.allObjects) [observer playerStateDidChange:state];
+    for (id<SGPlayerStateObserver> observer in sg_stateObservers.allObjects) {
+        if ([observer respondsToSelector:@selector(playerStateDidChange:)]) {
+            [observer playerStateDidChange:state];
+        }
+    }
 }
 
 static void report(id state, BOOL platform) {
     if (![state isKindOfClass:objc_getClass("SPTPlayerState")]) return;
     dispatch_block_t apply = ^{
-        if (platform) sg_platformReported = YES;
-        else if (sg_platformReported) return;
+        if (platform) {
+            sg_platformReported = YES;
+        } else if (sg_platformReported && sg_playerState) {
+            return;
+        }
         publish(state);
     };
     if (NSThread.isMainThread) apply();
@@ -69,10 +84,6 @@ static SGPlayerObserver *sg_ownObserver;
 %hook _TtC23NowPlaying_PlatformImpl28StatefulPlayerImplementation
 - (void)player:(id)player stateDidChange:(id)state {
     %orig;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        SGLog(@"player state: from %@, a %@, on the main thread %d", [player class], [state class], NSThread.isMainThread);
-    });
     report(state, YES);
 }
 %end

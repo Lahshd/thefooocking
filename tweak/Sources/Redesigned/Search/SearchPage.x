@@ -2,7 +2,6 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Search.h"
 
-// Layout passes without the header before that is logged.
 static const NSUInteger kMissesLogged = 60;
 
 static char kTitleKey;
@@ -25,7 +24,6 @@ static UIView *childNamed(UIView *host, NSString *marker) {
     return nil;
 }
 
-// A depth first search that leaves the list out: the header and the scrim sit beside it, and its cells are hundreds of views.
 static UIView *findOutsideList(UIView *view, NSString *identifier) {
     for (UIView *sub in view.subviews) {
         if ([sub isKindOfClass:UICollectionView.class]) continue;
@@ -50,7 +48,7 @@ static BOOL findParts(UIView *view) {
     if (sg_row && sg_list) return YES;
     static NSUInteger misses;
     if (++misses == kMissesLogged) {
-        SGLog(@"redesign search: page parts not found in %lu passes (toolbar row %@, list %@), the header left as Spotify's",
+        SGLog(@"redesign search: page parts not found in %lu passes (toolbar row %@, list %@)",
               (unsigned long)misses, sg_row ? @"found" : @"missing", sg_list ? @"found" : @"missing");
     }
     return NO;
@@ -93,11 +91,6 @@ static void layoutHeader(UIStackView *row) {
         if (faceClass && [part isKindOfClass:faceClass]) face = part;
         else vanish(part);
     }
-    if (row.semanticContentAttribute != UISemanticContentAttributeForceRightToLeft) {
-        row.semanticContentAttribute = UISemanticContentAttributeForceRightToLeft;
-        [row setNeedsLayout];
-    }
-    [row layoutIfNeeded];
 
     UILabel *title = titleIn(row);
     if (![title.text isEqualToString:text]) {
@@ -107,17 +100,10 @@ static void layoutHeader(UIStackView *row) {
     UIFont *font = SGRFont(UIFontTextStyleLargeTitle, UIFontWeightBold, UIContentSizeCategoryLarge);
     if (![title.font isEqual:font]) title.font = font;
 
-    CGFloat trailing = face ? CGRectGetMinX(face.frame) - SGRGrid : row.bounds.size.width;
+    CGFloat trailing = face && !CGRectIsEmpty(face.frame) ? CGRectGetMinX(face.frame) - SGRGrid : row.bounds.size.width;
     CGFloat height = ceil(font.lineHeight);
     CGRect frame = CGRectMake(0, round(CGRectGetMidY(row.bounds) - height / 2), MAX(0, trailing), height);
     if (!CGRectEqualToRect(title.frame, frame)) title.frame = frame;
-
-    static BOOL logged;
-    if (!logged && row.window && CGRectGetMinX(row.frame) >= 0 && row.bounds.size.width > 0) {
-        logged = YES;
-        SGLog(@"redesign search: toolbar row %@, avatar %@, title %@ \"%@\", scrim %@", NSStringFromCGRect(row.frame),
-              face ? NSStringFromCGRect(face.frame) : @"not found", NSStringFromCGRect(frame), text, sg_scrim ? @"found" : @"not found");
-    }
 }
 
 %hook _TtC21Browse_BrowsePageImpl24BrowsePageViewController
@@ -126,7 +112,6 @@ static void layoutHeader(UIStackView *row) {
     UIView *view = ((UIViewController *)self).viewIfLoaded;
     if (!view || !findParts(view)) return;
     layoutHeader(sg_row);
-    SGRSearchCloseGap(sg_list);
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {

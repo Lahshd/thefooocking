@@ -28,6 +28,37 @@ static CGRect sg_dockRow;   // window coordinates
 static __weak UIView *sg_dockHost;
 static NSTimer *sg_progressTimer;
 
+static void sgr_hideStrayPlayingSongInView(UIView *root) {
+    if (!root) return;
+
+    SGForEachView(root, ^(UIView *sub) {
+        if (![sub isKindOfClass:UILabel.class]) return;
+        UILabel *label = (UILabel *)sub;
+        if (![label.text isEqualToString:@"Playing Song"]) return;
+
+        label.text = @"";
+        label.attributedText = nil;
+        label.hidden = YES;
+        label.alpha = 0;
+        label.accessibilityElementsHidden = YES;
+
+        UIView *container = label.superview;
+        for (NSInteger depth = 0; depth < 2 && container && container != root; depth++) {
+            BOOL isCompactPill = container.bounds.size.height > 0 &&
+                                 container.bounds.size.height <= 48 &&
+                                 container.bounds.size.width > 0 &&
+                                 container.bounds.size.width < root.bounds.size.width * 0.65;
+            if (isCompactPill) {
+                container.hidden = YES;
+                container.alpha = 0;
+                container.userInteractionEnabled = NO;
+                container.accessibilityElementsHidden = YES;
+            }
+            container = container.superview;
+        }
+    });
+}
+
 CGRect SGRNowPlayingCardFrameIn(UIView *host, CGFloat *radius) {
     UIVisualEffectView *glass = sg_cardGlass;
     if (!glass.superview || !glass.window || !host) return CGRectNull;
@@ -74,7 +105,7 @@ static void roundView(UIView *view, CGFloat radius) {
 static CGFloat progressThickness(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     return [defaults objectForKey:SGRKeyNowPlayingProgressThickness]
-        ? MIN(5, MAX(0, [defaults doubleForKey:SGRKeyNowPlayingProgressThickness])) : 2;
+        ? MIN(5, MAX(0, [defaults doubleForKey:SGRKeyNowPlayingProgressThickness])) : 0;
 }
 
 @interface SGRMiniProgressView : UIView
@@ -93,6 +124,7 @@ static CGFloat progressThickness(void) {
     self.userInteractionEnabled = NO;
     self.isAccessibilityElement = NO;
     self.clipsToBounds = YES;
+    self.layer.masksToBounds = YES;
     _track = [UIView new];
     _track.backgroundColor = [UIColor colorWithWhite:1 alpha:0.24];
     _fill = [UIView new];
@@ -105,15 +137,18 @@ static CGFloat progressThickness(void) {
 - (void)setProgress:(CGFloat)progress thickness:(CGFloat)thickness {
     _progress = MIN(1, MAX(0, progress));
     _thickness = MIN(5, MAX(0, thickness));
-    self.hidden = _thickness <= 0;
+    BOOL visible = _thickness > 0;
+    self.hidden = !visible;
+    _track.hidden = !visible;
+    _fill.hidden = !visible || _progress <= 0.001;
     [self setNeedsLayout];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat horizontalInset = 8;
+    CGFloat horizontalInset = 18;
     CGFloat width = MAX(0, self.bounds.size.width - horizontalInset * 2);
-    CGFloat fillY = self.bounds.size.height - 3 - _thickness / 2;
+    CGFloat fillY = self.bounds.size.height - 6 - _thickness / 2;
     _track.frame = CGRectMake(horizontalInset, fillY, width, _thickness);
     _fill.frame = CGRectMake(horizontalInset, fillY, width * _progress, _thickness);
     _track.layer.cornerRadius = _thickness / 2;
@@ -139,13 +174,14 @@ static void updateMiniProgress(void) {
         BOOL hideOriginal = !transitioning && SGIsInside(line, sgr_nowPlayingRoot);
         if (originalAlpha) line.alpha = hideOriginal ? 0 : originalAlpha.doubleValue;
     }
-    custom.hidden = transitioning || progressThickness() <= 0;
-    if (transitioning) return;
+    CGFloat thick = progressThickness();
+    custom.hidden = transitioning || thick <= 0;
+    if (transitioning || thick <= 0) return;
 
     SPTPlayerState *state = SGPlayerState();
     double position = state.isPaused ? state.positionAsOfTimestamp : state.position;
     CGFloat progress = state.duration > 0 ? (CGFloat)(position / state.duration) : 0;
-    [(SGRMiniProgressView *)custom setProgress:progress thickness:progressThickness()];
+    [(SGRMiniProgressView *)custom setProgress:progress thickness:thick];
 }
 
 static void ensureMiniProgress(UIView *card) {
@@ -171,7 +207,10 @@ static void ensureMiniProgress(UIView *card) {
     if (progress.superview != card) [card addSubview:progress];
     [card bringSubviewToFront:progress];
     progress.frame = card.bounds;
+    progress.clipsToBounds = YES;
+    progress.layer.masksToBounds = YES;
     progress.layer.cornerRadius = MIN(kCardRadius, card.bounds.size.height / 2);
+    progress.layer.cornerCurve = kCACornerCurveContinuous;
     sg_miniProgressView = progress;
     updateMiniProgress();
     if (!sg_progressTimer) {
@@ -207,7 +246,6 @@ static void restyleCardContent(UIView *card) {
         UILabel *artist = (UILabel *)SGRFindByIdentifier(card, @"now-playing-subtitle-label", &kNowPlayingBarArtistKey);
         if ([title isKindOfClass:UILabel.class] && titleText.length && ![title.text isEqualToString:titleText]) title.text = titleText;
         if ([artist isKindOfClass:UILabel.class] && artistText.length && ![artist.text isEqualToString:artistText]) artist.text = artistText;
-        // Some full cards have no identifiers. They still need the title line, never an artist as the title.
         if (!title || !artist) {
             NSMutableArray<UILabel *> *labels = [NSMutableArray array];
             SGForEachView(card, ^(UIView *v) {
@@ -254,13 +292,7 @@ static void restyleCardContent(UIView *card) {
     ensureMiniProgress(card);
 }
 
-
 #pragma mark - docked beside the tab bar's buttons
-
-// Minimized, the card does not shrink into the row: scaled to fit it, its text and cover came out too small to read
-// (about 0.7 of their size). The row gets a pill of the mod's own, as high as the round buttons beside it, with only
-// what is needed at that size: the cover, the title on one line and play/pause. It reads the track off the player and
-// the cover off the card, and every tap on it is passed on to Spotify's own card or to the player.
 
 static const CGFloat kPillHeight = 48, kPillInset = 4, kPillGap = 10, kToggleWidth = 44;
 
@@ -272,7 +304,6 @@ static const CGFloat kPillHeight = 48, kPillInset = 4, kPillGap = 10, kToggleWid
 @property (nonatomic, readonly) UIButton *open;
 @property (nonatomic) BOOL paused;
 - (void)showTitle:(NSString *)title cover:(UIImage *)cover paused:(BOOL)paused;
-// Starts a long title scrolling again (an animation does not outlive the app in the background or the pill being off screen).
 - (void)resumeMarquee;
 @end
 
@@ -290,7 +321,6 @@ static void togglePlayback(void);
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     SGShapeGlass(self, kPillHeight / 2, YES);
 
-    // Behind everything: a touch anywhere on the pill but the button opens the player, and VoiceOver finds one element.
     _open = [UIButton buttonWithType:UIButtonTypeCustom];
     [_open addTarget:self action:@selector(opened) forControlEvents:UIControlEventTouchUpInside];
     _open.accessibilityTraits = UIAccessibilityTraitButton;
@@ -303,7 +333,6 @@ static void togglePlayback(void);
     _cover.userInteractionEnabled = NO;
     [self.contentView addSubview:_cover];
 
-    // The title sits in a clip: a title that fits stays put, a longer one slides to its end and back so it can be read whole.
     _titleClip = [UIView new];
     _titleClip.clipsToBounds = YES;
     _titleClip.userInteractionEnabled = NO;
@@ -349,7 +378,6 @@ static const CGFloat kMarqueeSpeed = 32, kMarqueePause = 1.4, kMarqueeFade = 18;
     CGFloat text = ceil([_title.text ?: @"" sizeWithAttributes:@{NSFontAttributeName: _title.font}].width);
     BOOL overflows = text > clip + 0.5 && clip > 0;
     BOOL moves = overflows && !UIAccessibilityIsReduceMotionEnabled();
-    // Under Reduce Motion a long title is cut with an ellipsis instead, as before.
     CGRect frame = CGRectMake(0, 0, moves ? text : clip, height);
     NSString *key = [NSString stringWithFormat:@"%@|%.1f|%d", _title.text, clip, moves];
     if (!CGRectEqualToRect(_title.frame, frame)) _title.frame = frame;
@@ -357,7 +385,6 @@ static const CGFloat kMarqueeSpeed = 32, kMarqueePause = 1.4, kMarqueeFade = 18;
     if ([key isEqualToString:_marqueeKey] && running == moves) return;
     _marqueeKey = key;
     [_title.layer removeAnimationForKey:@"marquee"];
-    // The right edge fades out while a title runs on past it.
     if (moves) {
         CAGradientLayer *mask = [CAGradientLayer layer];
         mask.frame = _titleClip.bounds;
@@ -412,12 +439,10 @@ static const CGFloat kMarqueeSpeed = 32, kMarqueePause = 1.4, kMarqueeFade = 18;
     _open.accessibilityLabel = _title.text;
     if (_cover.image != cover) _cover.image = cover;
     if (_paused != paused) {
-        // The glyph swaps in place, so the button does not jump while the track goes on.
         [UIView transitionWithView:_toggle duration:SGRReduceMotion() ? 0 : 0.15 options:UIViewAnimationOptionTransitionCrossDissolve
                         animations:^{ [self setPaused:paused]; } completion:nil];
     }
 }
-
 - (void)opened { openPlayer(); }
 - (void)toggled { togglePlayback(); }
 @end
@@ -434,7 +459,6 @@ static SGRMiniPlayer *miniPlayer(void) {
     return sg_mini;
 }
 
-// The cover the card shows, which Spotify loads a moment after a new track: read off the card on each of its layout passes.
 static UIImage *cardCover(void) {
     __block UIImage *image = nil;
     SGForEachView(sg_cardArtwork, ^(UIView *v) {
@@ -483,8 +507,6 @@ static void togglePlayback(void) {
     else [player pause:nil];
 }
 
-// A tap on the pill is the card's own: Spotify's tap recognizer sits on the card or on a view around it, and is fired
-// from the card outwards so the play button's own recognizer is never reached.
 static void openPlayer(void) {
     UIView *stop = sg_container.viewIfLoaded;
     for (UIView *v = sgr_nowPlayingCard ?: sg_cardArtwork; v; v = v.superview) {
@@ -512,12 +534,10 @@ static NSString *sg_miniTrackURI;
     NSUInteger generation = sg_miniTrackGeneration;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (refreshGeneration != sg_miniRefreshGeneration) return;
-        // The queue ended with the bar minimized: the pill has nothing left to show, so the whole bar comes back.
         if (!hasTrack() && SGRTabBarMinimized()) SGRSetTabBarMinimized(NO, YES);
         refreshMini();
     });
     if (!trackChanged) return;
-    // A new track's cover reaches the card a little after the state does.
     for (NSNumber *delay in @[@0.3, @1, @2.5]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (generation == sg_miniTrackGeneration) refreshMini();
@@ -535,7 +555,6 @@ static void applyDock(BOOL animated) {
     UIVisualEffectView *glass = sg_cardGlass;
     if (!view || !host || !host.window || glass.superview != view) return;
 
-    // Nothing is playing (or the player has not reported): there is no pill, and the card stays as Spotify has it.
     BOOL docked = sg_docked && hasTrack();
     SGRMiniPlayer *mini = miniPlayer();
     if (mini.superview != host) [host addSubview:mini];
@@ -543,17 +562,14 @@ static void applyDock(BOOL animated) {
 
     CGRect card = [host convertRect:glass.bounds fromView:glass];
     CGRect row = [host convertRect:sg_dockRow fromView:nil];
-    // The pill is as high as the buttons beside it, and keeps their middle.
     CGRect pill = CGRectMake(row.origin.x, CGRectGetMidY(row) - kPillHeight / 2, row.size.width, kPillHeight);
     CGRect target = docked ? pill : card;
     CGFloat pillAlpha = docked ? 1 : 0, cardAlpha = docked ? 0 : 1;
-
     BOOL settled = CGRectEqualToRect(mini.frame, target) && mini.alpha == pillAlpha && view.alpha == cardAlpha;
     mini.userInteractionEnabled = docked;
     view.userInteractionEnabled = !docked;
     if (settled) return;
 
-    // Out of sight, the pill waits on the card, so it comes out of it on the way down and goes back into it on the way up.
     if (mini.alpha < 0.01 && docked) {
         [mini resumeMarquee];
         [UIView performWithoutAnimation:^{
@@ -571,7 +587,6 @@ static void applyDock(BOOL animated) {
         [UIView performWithoutAnimation:apply];
         return;
     }
-    // A spring with no bounce: nothing was thrown, and it starts from wherever the pill is now if it is turned around.
     [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:1 initialSpringVelocity:0
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:apply completion:nil];
@@ -595,6 +610,7 @@ static void styleNowPlayingBar(UIViewController *container) {
 
     container.view.layer.backgroundColor = NULL;
     SGStripBackgrounds(bar);
+    sgr_hideStrayPlayingSongInView(container.view);
 
     CGRect frame = card ? SGFrameIn(card, container.view) : contentBounds(bar, container.view);
     if (CGRectIsNull(frame)) return;
@@ -612,7 +628,6 @@ static void styleNowPlayingBar(UIViewController *container) {
     sg_cardGlass = glass;
     glass.frame = frame;
     SGShapeGlass(glass, radius, NO);
-    // A new track can change the card's size and brings its cover; the pill follows them.
     if (sg_docked) applyDock(NO);
     else refreshMini();
 

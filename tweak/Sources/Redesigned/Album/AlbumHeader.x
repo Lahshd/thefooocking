@@ -8,7 +8,6 @@
 
 static const CGFloat kDissolve = 0.46, kTopScrim = 140, kTopScrimAlpha = 0.28;
 static const CGFloat kMinHero = 120, kMinCover = 80;
-
 static char kHeaderKey, kCoverKey, kTitleKey, kParentKey, kMetaKey, kAddKey, kDownloadKey, kPlayKey, kShuffleKey;
 static char kHeroKey, kHeroHeightKey, kHeaderHeightKey, kInfoKey, kHeaderWatchedKey, kRetryKey;
 static char kExploreKey, kRowWatchedKey, kMoreKey, kPinnedMoreKey;
@@ -53,7 +52,6 @@ static void setFrame(UIView *view, CGRect frame) {
     if (view && !CGRectIsEmpty(frame) && !CGRectEqualToRect(view.frame, frame)) view.frame = frame;
 }
 
-// The stack Spotify arranges the header's buttons in: the first one above `button`.
 static UIView *rowOf(UIView *button, UIView *header) {
     for (UIView *v = button.superview; v && v != header; v = v.superview) {
         if ([v isKindOfClass:UIStackView.class]) return v;
@@ -61,7 +59,6 @@ static UIView *rowOf(UIView *button, UIView *header) {
     return nil;
 }
 
-// Installs `laidOut` on the view's own pass once, under `key`.
 static void watch(UIView *view, const void *key, void (^laidOut)(UIView *view)) {
     if (!view || objc_getAssociatedObject(view, key)) return;
     objc_setAssociatedObject(view, key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -74,7 +71,6 @@ static void watch(UIView *view, const void *key, void (^laidOut)(UIView *view)) 
 @property (nonatomic, readonly) UIImageView *picture;
 @property (nonatomic, copy) UIColor *fieldColor;
 - (void)followCover:(UIImageView *)source;
-// Apple Music's square animated cover over the picture, where it has one. The same album again is a no-op.
 - (void)findMotionOf:(NSString *)album by:(NSString *)artist;
 @end
 
@@ -88,6 +84,7 @@ static char kReadyContext;
     AVQueuePlayer *_player;
     AVPlayerLooper *_looper;
     AVPlayerLayer *_motion;
+    BOOL _observingReady;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -110,18 +107,43 @@ static char kReadyContext;
     _dissolve = [CAGradientLayer layer];
     _dissolve.zPosition = 2;
     [self.layer addSublayer:_dissolve];
+
     self.fieldColor = SGRNeutralField();
-    // The colour is read off the main thread, so it can land after the last layout pass of the page.
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sgr_fieldColorDidChange)
-                                               name:SGRFieldColorDidChangeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sgr_fieldColorDidChange) name:SGRFieldColorDidChangeNotification object:nil];
     return self;
 }
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self teardownMotion];
+}
+
+- (void)teardownMotion {
     [_fetch cancel];
-    [_motion removeObserver:self forKeyPath:@"readyForDisplay" context:&kReadyContext];
-    [_player pause];
+    _fetch = nil;
+
+    if (_observingReady && _motion) {
+        @try {
+            [_motion removeObserver:self forKeyPath:@"readyForDisplay" context:&kReadyContext];
+        } @catch (__unused NSException *e) {}
+        _observingReady = NO;
+    }
+
+    if (_player) {
+        [_player pause];
+        [_player removeAllItems];
+        _player = nil;
+    }
+
+    if (_looper) {
+        [_looper disableLooping];
+        _looper = nil;
+    }
+
+    if (_motion) {
+        [_motion removeFromSuperlayer];
+        _motion = nil;
+    }
 }
 
 - (void)sgr_fieldColorDidChange {
@@ -133,9 +155,7 @@ static char kReadyContext;
     _fieldColor = [color copy];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _dissolve.colors = @[(id)[color colorWithAlphaComponent:0].CGColor,
-                         (id)[color colorWithAlphaComponent:0.72].CGColor,
-                         (id)color.CGColor];
+    _dissolve.colors = @[(id)[color colorWithAlphaComponent:0].CGColor, (id)[color colorWithAlphaComponent:0.72].CGColor, (id)color.CGColor];
     _dissolve.locations = @[@0, @0.62, @1];
     [CATransaction commit];
 }
@@ -158,12 +178,23 @@ static char kReadyContext;
 }
 
 - (void)findMotionOf:(NSString *)album by:(NSString *)artist {
-    if (!album.length || !artist.length || !SGFlag(SGRKeyAnimatedCovers, YES)) return;
-    // Not even looked up while it could not move: the clip is megabytes.
-    if (SGRReduceMotion() || NSProcessInfo.processInfo.lowPowerModeEnabled) return;
+    if (!album.length || !artist.length || !SGFlag(SGRKeyAnimatedCovers, YES)) {
+        _motionFor = nil;
+        [self teardownMotion];
+        return;
+    }
+    if (SGRReduceMotion() || NSProcessInfo.processInfo.lowPowerModeEnabled) {
+        _motionFor = nil;
+        [self teardownMotion];
+        return;
+    }
+
     NSString *wanted = [NSString stringWithFormat:@"%@\n%@", artist, album];
     if ([_motionFor isEqualToString:wanted]) return;
+
     _motionFor = wanted;
+    [self teardownMotion];
+
     __weak SGRAlbumHero *weakSelf = self;
     SGAppleArtworkFind(artist, album, NO, ^(SGCanvas *canvas, NSString *note) {
         SGRAlbumHero *hero = weakSelf;
@@ -184,27 +215,44 @@ static char kReadyContext;
     });
 }
 
-// Muted, never on AirPlay, and letting the screen lock: a picture, not a video.
 - (void)playMotion:(NSURL *)file {
-    if (_motion) return;
-    AVQueuePlayer *player = [AVQueuePlayer new];
+    [self teardownMotion];
+    if (!file) return;
+
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:file];
+    AVQueuePlayer *player = [AVQueuePlayer queuePlayerWithItems:@[item]];
     player.muted = YES;
     player.allowsExternalPlayback = NO;
     player.preventsDisplaySleepDuringVideoPlayback = NO;
-    _looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:[AVPlayerItem playerItemWithURL:file]];
+
+    _looper = [AVPlayerLooper playerLooperWithPlayer:player templateItem:item];
     _player = player;
+
     _motion = [AVPlayerLayer playerLayerWithPlayer:player];
     _motion.videoGravity = AVLayerVideoGravityResizeAspectFill;
     _motion.zPosition = 0.5;
     _motion.opacity = 0;
     _motion.frame = self.bounds;
     [self.layer addSublayer:_motion];
+
     [_motion addObserver:self forKeyPath:@"readyForDisplay" options:0 context:&kReadyContext];
+    _observingReady = YES;
+
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    for (NSNotificationName name in @[UIApplicationDidBecomeActiveNotification, UIApplicationWillResignActiveNotification,
-                                      NSProcessInfoPowerStateDidChangeNotification, UIAccessibilityReduceMotionStatusDidChangeNotification]) {
+    [center removeObserver:self name:UIApplicationDidBecomeActiveNotification object:nil];
+    [center removeObserver:self name:UIApplicationWillResignActiveNotification object:nil];
+    [center removeObserver:self name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+    [center removeObserver:self name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+
+    for (NSNotificationName name in @[
+        UIApplicationDidBecomeActiveNotification,
+        UIApplicationWillResignActiveNotification,
+        NSProcessInfoPowerStateDidChangeNotification,
+        UIAccessibilityReduceMotionStatusDidChangeNotification
+    ]) {
         [center addObserver:self selector:@selector(updateMotionSoon) name:name object:nil];
     }
+
     [self updateMotion];
 }
 
@@ -213,21 +261,24 @@ static char kReadyContext;
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
         return;
     }
+    __weak SGRAlbumHero *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self->_motion.readyForDisplay || self->_motion.opacity > 0) return;
+        SGRAlbumHero *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf->_motion.readyForDisplay || strongSelf->_motion.opacity > 0) return;
         [CATransaction begin];
         [CATransaction setAnimationDuration:SGRCrossfade];
-        self->_motion.opacity = 1;
+        strongSelf->_motion.opacity = 1;
         [CATransaction commit];
     });
 }
 
-// The power state is reported off the main thread.
 - (void)updateMotionSoon {
-    dispatch_async(dispatch_get_main_queue(), ^{ [self updateMotion]; });
+    __weak SGRAlbumHero *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf updateMotion];
+    });
 }
 
-// Only while the page is on screen and in front: a page under another one, or a tab away, holds still.
 - (void)updateMotion {
     if (!_player) return;
     BOOL front = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
@@ -242,14 +293,15 @@ static char kReadyContext;
     if (_cover == source) return;
     _cover = source;
     __weak SGRAlbumHero *weakSelf = self;
-    SGRObserveImage(source, ^(UIImageView *view) { [weakSelf takeCover:view late:YES]; });
+    SGRObserveImage(source, ^(UIImageView *view) {
+        [weakSelf takeCover:view late:YES];
+    });
 }
 
 - (void)takeCover:(UIImageView *)source late:(BOOL)late {
     UIImage *image = source.image;
     if (!image || source.bounds.size.width < kMinCover || _picture.image == image) return;
     _picture.image = image;
-    // The page's field takes its colour from the same picture.
     SGRAlbumSetArtwork(self, image);
     SGRRevealMark(SGRAlbumPageOf(self), SGRRevealPicture);
     static BOOL logged;
@@ -291,7 +343,6 @@ static void applyHero(UIView *header, UIView *cover, CGFloat bottom) {
     if (height < kMinHero) return;
     setFrame(hero, CGRectMake(0, 0, header.bounds.size.width, height));
     hero.fieldColor = SGRAlbumFieldColor(header);
-
     [hero followCover:coverImageIn(cover)];
     conceal(cover);
 }
@@ -303,7 +354,6 @@ static NSString *trimmed(NSString *text) {
     return clean.length ? clean : nil;
 }
 
-// The first label under `root` with more than a letter in it: the facepile's initials are labels of their own.
 static NSString *firstText(UIView *root) {
     __block NSString *found = nil;
     SGForEachView(root, ^(UIView *v) {
@@ -317,7 +367,9 @@ static NSString *firstText(UIView *root) {
 static NSString *metadataText(UIView *metadata) {
     NSMutableArray<UILabel *> *labels = [NSMutableArray array];
     SGForEachView(metadata, ^(UIView *v) {
-        if ([v isKindOfClass:UILabel.class] && trimmed(((UILabel *)v).text) && v.window) [labels addObject:(UILabel *)v];
+        if ([v isKindOfClass:UILabel.class] && trimmed(((UILabel *)v).text) && v.window) {
+            [labels addObject:(UILabel *)v];
+        }
     });
     [labels sortUsingComparator:^NSComparisonResult(UILabel *a, UILabel *b) {
         CGFloat ax = [a convertPoint:CGPointZero toView:metadata].x, bx = [b convertPoint:CGPointZero toView:metadata].x;
@@ -330,7 +382,6 @@ static NSString *metadataText(UIView *metadata) {
 
 static void applyHeader(UIView *header, UIView *page);
 
-// The Kit's view over the whole header, its content on the header's bottom edge; Spotify's own column goes.
 static SGRHeaderInfo *applyInfo(UIView *header, UIView *page) {
     SGRHeaderInfo *info = objc_getAssociatedObject(header, &kInfoKey);
     if (!info) {
@@ -339,19 +390,22 @@ static SGRHeaderInfo *applyInfo(UIView *header, UIView *page) {
     }
     if (info.superview != header) [header addSubview:info];
     else if (header.subviews.lastObject != info) [header bringSubviewToFront:info];
+
     SGRAlbumHero *hero = objc_getAssociatedObject(header, &kHeroKey);
     for (UIView *sub in header.subviews) {
         if (sub != info && sub != hero) blank(sub);
     }
-    setFrame(info, header.bounds);
 
+    setFrame(info, header.bounds);
     UIView *title = SGRFindByIdentifier(header, @"CreativeWorkPlatform.Components.UI.TitleRow", &kTitleKey);
     UIView *parent = SGRFindByIdentifier(header, @"CreativeWorkPlatform.Components.UI.ParentRow", &kParentKey);
     UIView *metadata = SGRFindByIdentifier(header, @"Components.UI.MetadataRow", &kMetaKey);
     NSString *name = firstText(title), *length = metadataText(metadata);
     NSString *artist = firstText(parent) ?: trimmed(parent.accessibilityLabel);
+
     [info showTitle:name creator:artist length:length about:nil];
     [(SGRAlbumHero *)objc_getAssociatedObject(header, &kHeroKey) findMotionOf:name by:artist];
+
     NSInteger tries = [objc_getAssociatedObject(header, &kRetryKey) integerValue];
     if (!length && metadata && tries < 12) {
         objc_setAssociatedObject(header, &kRetryKey, @(tries + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -362,8 +416,6 @@ static SGRHeaderInfo *applyInfo(UIView *header, UIView *page) {
     }
 
     [info showCreatorLink:parent];
-
-    // More, pinned over the page rather than left in the header, which is blanked and scrolls away.
     SGRPinnedMore(page, &kPinnedMoreKey, SGRFindByIdentifier(header, @"Components.UI.ContextMenuButton*", &kMoreKey));
 
     UIView *play = floatingIn(page, @"header-play-button", &kPlayKey);
@@ -371,10 +423,9 @@ static SGRHeaderInfo *applyInfo(UIView *header, UIView *page) {
     UIView *add = SGRFindByIdentifier(header, @"Components.UI.AddToButton", &kAddKey);
     UIView *download = SGRFindByIdentifier(header, @"DownloadButton.Granular*", &kDownloadKey);
     [info showAlbumShuffle:shuffle play:play download:download add:add playColor:SGRAlbumFieldColor(header)];
-    // Only what the two floating buttons draw goes: a concealed layer still sends the actions the row fires.
+
     if (play) conceal(wrapperFor(play, page));
     if (shuffle) conceal(wrapperFor(shuffle, page));
-    // The kind and the date are waited for too: arriving late they pushed the title up by a line.
     if (name && play && length) SGRRevealMark(page, SGRRevealHeader);
 
     UIView *inRow = add ?: download ?: SGRFindByIdentifier(header, @"Components.UI.WatchFeedEntityExplorerButton", &kExploreKey);
@@ -386,9 +437,13 @@ static SGRHeaderInfo *applyInfo(UIView *header, UIView *page) {
     static BOOL logged;
     if (!logged && header.window && title) {
         logged = YES;
-        SGLog(@"redesign album: own block \"%@\" by %@, \"%@\"; shuffle %@, play %@, %@", firstText(title),
-              firstText(parent) ?: @"nobody", metadataText(metadata) ?: @"no metadata", shuffle ? @"found" : @"missing",
-              play ? @"found" : @"missing", add ? @"add" : (download ? @"download" : @"nothing on the right"));
+        SGLog(@"redesign album: own block \"%@\" by %@, \"%@\"; shuffle %@, play %@, %@",
+              firstText(title),
+              firstText(parent) ?: @"nobody",
+              metadataText(metadata) ?: @"no metadata",
+              shuffle ? @"found" : @"missing",
+              play ? @"found" : @"missing",
+              add ? @"add" : (download ? @"download" : @"nothing on the right"));
     }
     return info;
 }
@@ -413,11 +468,9 @@ static void applyWash(UIView *page) {
 
 static void applyHeader(UIView *header, UIView *page) {
     if (!SGRFindByIdentifier(header, @"CreativeWorkPlatform.Components.UI.TitleRow", &kTitleKey)) return;
-    // An album's page: its curtain waits for all of it (AlbumField.x put it up).
     SGRRevealHold(page, SGRRevealPage);
     applyWash(page);
     SGRHeaderInfo *info = applyInfo(header, page);
-
     CGFloat rest = MAX([objc_getAssociatedObject(header, &kHeaderHeightKey) doubleValue], header.bounds.size.height);
     objc_setAssociatedObject(header, &kHeaderHeightKey, @(rest), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGFloat bottom = rest - SGRHeaderInfoBottom - [info contentHeightForWidth:header.bounds.size.width] + SGRHeaderInfoTitleRise;

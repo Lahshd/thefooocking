@@ -4,16 +4,16 @@ workflows:
     max_build_duration: 30
     instance_type: mac_mini_m2
     environment:
+      xcode: 26.5
       vars:
         THEOS: $CM_BUILD_DIR/theos
-        # Add SG_FLAG_LIST in Codemagic UI under Environment variables if needed
     scripts:
       - name: Clone Theos and Submodules
         script: |
           git clone --recursive https://github.com/theos/theos.git $THEOS
       - name: Install Build Tools
         script: |
-          brew install make dpkg ldid
+          brew install make dpkg ldid zip
       - name: Download Decrypted IPA
         script: |
           curl -Lo decrypted.ipa https://files.catbox.moe/qa5eyg.ipa
@@ -26,6 +26,21 @@ workflows:
       - name: Build Tweak (.deb)
         script: |
           env -u MAKELEVEL gmake -C tweak clean package
+      - name: Build Merged IPA and Zip
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          if ! command -v cyan >/dev/null 2>&1; then
+            uv tool install 'cyan @ git+https://github.com/asdfzxcvbn/pyzule-rw'
+          fi
+          mkdir -p out
+          chmod +x scripts/pipeline.sh
+          bash ./scripts/pipeline.sh decrypted.ipa --no-flex -o out/Taurus.ipa
+          zip -j out/Taurus_ipa.zip out/Taurus.ipa
     artifacts:
+      - "out/Taurus_ipa.zip"
       - "tweak/packages/*.deb"
-      - "decrypted.ipa"

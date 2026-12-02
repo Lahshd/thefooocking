@@ -1,5 +1,6 @@
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
+#import "../../Shared/Player/PlayerSettings.h"
 #import "NowPlaying.h"
 
 NSArray<SGModSection *> *SGNativePlayerScreenSections(void) {
@@ -26,6 +27,7 @@ NSArray<SGModSection *> *SGNativePlayerScreenSections(void) {
         ]),
         SGSection(@"Hide on the player", @[
             SGHideRow(@"Lyrics preview", nil, SGHideLyricsInline),
+            SGHideRow(@"Switch to video", nil, SGKeyHideVideoSwitch),
             SGHideRow(@"Shuffle", nil, SGHideShuffle),
             SGHideRow(@"Repeat", nil, SGHideRepeat),
             SGHideRow(@"Add to playlist", nil, SGHideAddTo),

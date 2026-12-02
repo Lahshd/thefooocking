@@ -1,4 +1,6 @@
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Shared/Player/SpeedPitch.h"
@@ -6,6 +8,8 @@
 #import "Shared/LyricsSources/LyricsSources.h"
 #import "Shared/AnimatedArtwork/AnimatedArtwork.h"
 #import "Shared/LocalFiles/LocalFiles.h"
+#import "Shared/SGRLocalCanvasStore.h"
+#import "PlayerLocalCanvas.h"
 #import "Player.h"
 #import "SGRPlayerMenu.h"
 
@@ -26,6 +30,109 @@ static BOOL sgr_menuOn;
 static __weak UIView *sgr_moreButton;
 static NSTimeInterval sgr_moreTappedAt;
 static char kTakeoverKey, kWatchedKey, kDimmingKey, kMaskKey, kSavedMaskKey, kClaimKey, kTakenKey, kHiddenDimmingsKey;
+
+#pragma mark - local canvas video picker
+
+@interface SGRLocalCanvasPickerCoordinator : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, copy) NSString *trackKey;
+@end
+
+static SGRLocalCanvasPickerCoordinator *sgr_activeCanvasPicker;
+
+@implementation SGRLocalCanvasPickerCoordinator
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *picked = urls.firstObject;
+    NSString *key = self.trackKey;
+    sgr_activeCanvasPicker = nil;
+    if (!picked || !key.length) return;
+
+    NSError *error = nil;
+    BOOL saved = [[SGRLocalCanvasStore sharedStore] saveVideoFromURL:picked forTrackKey:key error:&error];
+    if (saved) {
+        SGLog(@"redesign player menu: saved local canvas video for key %@", key);
+        SGRRefreshActiveLocalCanvas();
+    } else {
+        SGLog(@"redesign player menu: failed saving local canvas video (%@)", error.localizedDescription);
+    }
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    sgr_activeCanvasPicker = nil;
+}
+
+@end
+
+static void SGRPresentLocalCanvasPicker(UIViewController *presenter, NSString *trackKey) {
+    if (!presenter || !trackKey.length) return;
+    UIDocumentPickerViewController *picker = nil;
+    if (@available(iOS 14.0, *)) {
+        picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeMovie, UTTypeVideo] asCopy:YES];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.movie", @"public.video"] inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
+    }
+    SGRLocalCanvasPickerCoordinator *coordinator = [SGRLocalCanvasPickerCoordinator new];
+    coordinator.trackKey = trackKey;
+    sgr_activeCanvasPicker = coordinator;
+    picker.delegate = coordinator;
+    picker.allowsMultipleSelection = NO;
+    [presenter presentViewController:picker animated:YES completion:nil];
+}
+
+static NSString *SGRLocalCanvasKeyForCurrentTrack(void) {
+    SPTPlayerTrack *track = SGPlayerState().track;
+    if (!track) return nil;
+
+    NSString *uri = SGURIString(track.URI);
+    NSDictionary *metadata = SGTrackOriginalMetadata(track) ?: ([track respondsToSelector:@selector(metadata)] ? track.metadata : nil);
+
+    BOOL isLocal = SGLocalFileIs(uri)
+        || [uri hasPrefix:@"spotify:local:"]
+        || [uri hasPrefix:@"file://"]
+        || (uri.length && ![uri hasPrefix:@"spotify:track:"] && ![uri hasPrefix:@"spotify:episode:"]);
+    if (!isLocal && [metadata isKindOfClass:NSDictionary.class]) {
+        NSString *localFlag = [metadata[@"is_local"] isKindOfClass:NSString.class] ? metadata[@"is_local"] : nil;
+        if ([localFlag isEqualToString:@"true"] || [localFlag isEqualToString:@"1"]) {
+            isLocal = YES;
+        }
+    }
+    if (!isLocal) return nil;
+
+    NSString *title = nil;
+    if ([metadata isKindOfClass:NSDictionary.class] && [metadata[@"title"] isKindOfClass:NSString.class]) {
+        title = metadata[@"title"];
+    }
+    if (!title.length && [track respondsToSelector:@selector(name)]) {
+        id nameValue = ((id (*)(id, SEL))objc_msgSend)(track, @selector(name));
+        if ([nameValue isKindOfClass:NSString.class]) title = nameValue;
+    }
+
+    NSString *artist = nil;
+    if ([metadata isKindOfClass:NSDictionary.class] && [metadata[@"artist_name"] isKindOfClass:NSString.class]) {
+        artist = metadata[@"artist_name"];
+    } else if ([track respondsToSelector:@selector(artistName)]) {
+        id artistValue = ((id (*)(id, SEL))objc_msgSend)(track, @selector(artistName));
+        if ([artistValue isKindOfClass:NSString.class]) artist = artistValue;
+    }
+
+    NSString *album = ([metadata isKindOfClass:NSDictionary.class] && [metadata[@"album_title"] isKindOfClass:NSString.class]) ? metadata[@"album_title"] : nil;
+
+    long long durationMs = 0;
+    if ([metadata isKindOfClass:NSDictionary.class] && [metadata[@"duration"] respondsToSelector:@selector(longLongValue)]) {
+        durationMs = [metadata[@"duration"] longLongValue];
+    }
+
+    NSString *key = [[SGRLocalCanvasStore sharedStore] trackKeyForTitle:title
+                                                                artist:artist
+                                                                 album:album
+                                                        durationMillis:durationMs
+                                                           isLocalFile:YES];
+    if (key.length) return key;
+    return uri.length ? [NSString stringWithFormat:@"local_uri_%@", uri] : @"local_track_fallback";
+}
 
 #pragma mark - where each of Spotify's rows goes
 
@@ -636,6 +743,65 @@ static SGRPlayerMenuItem *editInfoItem(SGRPlayerMenuTakeover *takeover) {
     return item;
 }
 
+static SGRPlayerMenuItem *localCanvasItem(SGRPlayerMenuTakeover *takeover) {
+    NSString *trackKey = SGRLocalCanvasKeyForCurrentTrack();
+    SGLog(@"redesign player menu: localCanvasItem trackKey=%@", trackKey ?: @"<nil>");
+    if (!trackKey.length) return nil;
+
+    BOOL hasExisting = ([[SGRLocalCanvasStore sharedStore] videoURLForTrackKey:trackKey] != nil);
+    __weak SGRPlayerMenuTakeover *weak = takeover;
+
+    if (!hasExisting) {
+        SGRPlayerMenuItem *importItem = [SGRPlayerMenuItem itemWithTitle:@"Import Local Canvas"
+                                                                   image:symbol(@"film")
+                                                                  action:^{
+            SGRPlayerMenuTakeover *strong = weak;
+            UIViewController *sheet = strong.sheet;
+            UIViewController *presenter = sheet.presentingViewController;
+            if (!strong || !sheet || !presenter) return;
+            closeCard(strong);
+            [sheet dismissViewControllerAnimated:NO completion:^{
+                SGRPresentLocalCanvasPicker(presenter, trackKey);
+            }];
+        }];
+        importItem.key = @"spotifyglass.localCanvas";
+        return importItem;
+    }
+
+    SGRPlayerMenuItem *parent = [SGRPlayerMenuItem itemWithTitle:@"Local Canvas"
+                                                           image:symbol(@"film.fill")
+                                                          action:nil];
+    parent.key = @"spotifyglass.localCanvas";
+    parent.subtitle = @"Active";
+
+    SGRPlayerMenuItem *replaceChoice = [SGRPlayerMenuItem itemWithTitle:@"Replace Video" image:nil action:^{
+        SGRPlayerMenuTakeover *strong = weak;
+        UIViewController *sheet = strong.sheet;
+        UIViewController *presenter = sheet.presentingViewController;
+        if (!strong || !sheet || !presenter) return;
+        closeCard(strong);
+        [sheet dismissViewControllerAnimated:NO completion:^{
+            SGRPresentLocalCanvasPicker(presenter, trackKey);
+        }];
+    }];
+    replaceChoice.key = @"spotifyglass.localCanvas.replace";
+
+    SGRPlayerMenuItem *removeChoice = [SGRPlayerMenuItem itemWithTitle:@"Remove Video" image:nil action:^{
+        SGRPlayerMenuTakeover *strong = weak;
+        [[SGRLocalCanvasStore sharedStore] removeVideoForTrackKey:trackKey error:nil];
+        SGRRefreshActiveLocalCanvas();
+        if (strong.sheet) {
+            closeCard(strong);
+            [strong.sheet dismissViewControllerAnimated:YES completion:nil];
+        }
+    }];
+    removeChoice.key = @"spotifyglass.localCanvas.remove";
+    removeChoice.destructive = YES;
+
+    parent.children = @[replaceChoice, removeChoice];
+    return parent;
+}
+
 static NSArray<SGRPlayerMenuSection *> *sectionsFor(SGRPlayerMenuTakeover *t, NSArray<SGRPlayerMenuSpotifyRow *> *rows) {
     NSMutableArray<SGRPlayerMenuItem *> *tiles = [NSMutableArray array], *main = [NSMutableArray array],
                                   *feedback = [NSMutableArray array], *more = [NSMutableArray array],
@@ -665,6 +831,8 @@ static NSArray<SGRPlayerMenuSection *> *sectionsFor(SGRPlayerMenuTakeover *t, NS
     [main addObject:backgroundStyleItem(t)];
     [main addObject:lyricsBlurItem(t)];
     [main addObject:lyricsSourceItem(t)];
+    SGRPlayerMenuItem *localCanvas = localCanvasItem(t);
+    if (localCanvas) [main addObject:localCanvas];
     SGRPlayerMenuItem *editInfo = editInfoItem(t);
     if (editInfo) [main addObject:editInfo];
     if (more.count == 1) {

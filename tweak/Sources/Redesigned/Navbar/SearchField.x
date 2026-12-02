@@ -22,54 +22,6 @@ static void whiten(UIView *view) {
     }
 }
 
-static void traceField(UIView *button, NSString *when) {
-    if (!SGIsDebugBuild()) return;
-    UIView *pane = nil, *dim = nil;
-    for (UIView *sub in button.subviews) {
-        if ([sub isKindOfClass:UIVisualEffectView.class]) pane = sub;
-    }
-    for (UIView *v = button; v && !dim; v = v.superview) {
-        if (v.hidden || v.alpha < 0.99) dim = v;
-    }
-    SGLog(@"search field %@: window %d, %@, pane %@, hidden by %@", when, button.window != nil,
-          NSStringFromCGSize(button.bounds.size), pane ? @"attached" : @"missing",
-          dim ? NSStringFromClass(dim.class) : @"nothing");
-}
-
-static void sampleField(__weak UIView *weakButton, int step) {
-    UIView *button = weakButton;
-    if (!button || step > 40) return;
-    UIWindow *window = button.window;
-    UIView *dim = nil;
-    for (UIView *v = button; v && !dim; v = v.superview) {
-        if (v.hidden || v.alpha < 0.99) dim = v;
-    }
-    UIView *pane = nil;
-    for (UIView *sub in button.subviews) {
-        if ([sub isKindOfClass:UIVisualEffectView.class]) pane = sub;
-    }
-    CGColorRef fill = button.layer.backgroundColor;
-    SGLog(@"search field +%4dms: window %d, in window %@, alpha %.2f hidden %d, dimmed by %@, pane %@ alpha %.2f, fill alpha %.2f, radius %.1f",
-          step * 50, window != nil,
-          NSStringFromCGRect([button convertRect:button.bounds toView:window]),
-          button.alpha, button.hidden, dim ? NSStringFromClass(dim.class) : @"nothing",
-          pane ? @"attached" : @"missing", pane ? pane.alpha : -1,
-          fill ? CGColorGetAlpha(fill) : -1, button.layer.cornerRadius);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        sampleField(weakButton, step + 1);
-    });
-}
-
-// One burst per arrival, so three trips in and out read as three bursts rather than three overlaid.
-static void traceFieldArriving(UIView *button) {
-    if (!SGIsDebugBuild() || !button.window) return;
-    static NSTimeInterval last;
-    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
-    if (now - last < 2.5) return;
-    last = now;
-    sampleField(button, 0);
-}
-
 static void styleSearchField(UIView *button) {
     CGSize size = button.bounds.size;
     if (size.width < 200 || size.height < 40 || size.height > 60) return;
@@ -88,7 +40,6 @@ static void styleSearchField(UIView *button) {
     SGShapeGlass(glass, size.height / 2, YES);
 
     SGForEachView(button, ^(UIView *v) { whiten(v); });
-    traceField(button, @"styled");
 }
 
 %hook _TtCCE16Encore_ButtonKitO16EncoreFoundation6Encore6Button8Tertiary
@@ -96,13 +47,8 @@ static void styleSearchField(UIView *button) {
     %orig;
     styleSearchField((UIView *)self);
 }
-// Back from the full screen search the field is styled before it draws, not a layout pass later.
 - (void)didMoveToWindow {
     %orig;
-    if (isSearchField((UIView *)self)) {
-        traceField((UIView *)self, @"moved");
-        traceFieldArriving((UIView *)self);
-    }
     styleSearchField((UIView *)self);
 }
 - (void)didAddSubview:(UIView *)subview {
@@ -113,13 +59,15 @@ static void styleSearchField(UIView *button) {
 
 %hook UILabel
 - (void)setTextColor:(UIColor *)color {
-    %orig(SGIsInside((UIView *)self, sg_searchField) ? UIColor.whiteColor : color);
+    UIView *field = sg_searchField;
+    %orig((field && field.window && SGIsInside((UIView *)self, field)) ? UIColor.whiteColor : color);
 }
 %end
 
 %hook SPTEncoreIconView
 - (void)setForegroundColor:(UIColor *)color {
-    %orig(SGIsInside((UIView *)self, sg_searchField) ? UIColor.whiteColor : color);
+    UIView *field = sg_searchField;
+    %orig((field && field.window && SGIsInside((UIView *)self, field)) ? UIColor.whiteColor : color);
 }
 %end
 

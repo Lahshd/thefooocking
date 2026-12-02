@@ -5,29 +5,19 @@
 NSString *const SGRSearchListIdentifier = @"BrowsePage.ContentScrollView";
 
 typedef NS_ENUM(NSInteger, SGRSearchKind) {
-    SGRSearchKindPending,   // the cell's root is not in yet: left as it is
+    SGRSearchKindPending,
     SGRSearchKindKeep,
     SGRSearchKindDrop,
 };
 
-// The items looked at from the top of the list for the first card before the gap is taken as none.
 static const NSInteger kGapItems = 24;
 
 static char kCollapsedKey;
 
 static CGFloat sg_gap;
-// Collapses and expansions so far, so a layout pass of the page measures again after one.
 static NSUInteger sg_changes;
 static __weak UICollectionView *sg_list;
 static BOOL sg_measureQueued;
-
-static void logOnce(NSString *what) {
-    static NSMutableSet<NSString *> *logged;
-    if (!logged) logged = [NSMutableSet set];
-    if ([logged containsObject:what]) return;
-    [logged addObject:what];
-    SGLog(@"redesign search: %@", what);
-}
 
 static BOOL isBrowseCell(UIView *content) {
     if (!content) return NO;
@@ -42,22 +32,32 @@ static BOOL isBrowseCell(UIView *content) {
     return answer.boolValue;
 }
 
-static SGRSearchKind kindOf(UIView *root) {
-    if (!root) return SGRSearchKindPending;
-    return [root.accessibilityIdentifier isEqualToString:@"Components.UI.CategoryCardBrowse"] ? SGRSearchKindKeep : SGRSearchKindDrop;
+static UIView *findCellRoot(UIView *content) {
+    UIView *first = content.subviews.firstObject;
+    if (!first) return nil;
+    return first.subviews.firstObject ?: first;
 }
 
-// What a dropped cell holds, for the log: the first identifier in it, else its root's class.
-static NSString *describe(UIView *root) {
-    __block NSString *identifier = nil;
-    SGForEachView(root, ^(UIView *v) {
-        if (!identifier && v.accessibilityIdentifier.length) identifier = v.accessibilityIdentifier;
-    });
-    return identifier ?: NSStringFromClass(root.class);
+static SGRSearchKind kindOf(UIView *root) {
+    if (!root) return SGRSearchKindPending;
+    if ([root.accessibilityIdentifier isEqualToString:@"Components.UI.CategoryCardBrowse"]) return SGRSearchKindKeep;
+    BOOL hasContent = NO;
+    for (UIView *sub in root.subviews) {
+        if (!sub.hidden && sub.alpha > 0.01 && !CGRectIsEmpty(sub.bounds)) {
+            hasContent = YES;
+            break;
+        }
+    }
+    if (!hasContent && !root.accessibilityIdentifier.length && CGRectIsEmpty(root.bounds)) {
+        return SGRSearchKindPending;
+    }
+    return SGRSearchKindDrop;
 }
 
 static void shift(UICollectionViewCell *cell) {
-    CGAffineTransform moved = CGAffineTransformMakeTranslation(0, -sg_gap);
+    CGAffineTransform moved = (sg_gap > 0 && CGRectGetMinY(cell.frame) >= sg_gap)
+        ? CGAffineTransformMakeTranslation(0, -sg_gap)
+        : CGAffineTransformIdentity;
     if (!CGAffineTransformEqualToTransform(cell.transform, moved)) cell.transform = moved;
 }
 
@@ -82,7 +82,6 @@ static void expand(UICollectionViewCell *cell) {
     cell.accessibilityElementsHidden = NO;
 }
 
-// The top of the first item with a height, when every item above it has none; 0 when the list starts with one.
 static CGFloat measure(UICollectionView *list) {
     BOOL collapsedAbove = NO;
     NSInteger seen = 0;
@@ -117,7 +116,6 @@ void SGRSearchCloseGap(UICollectionView *list) {
     CGFloat gap = measure(list);
     if (gap == sg_gap) return;
     sg_gap = gap;
-    SGLog(@"redesign search: cards moved up %.0fpt, the spacing the collapsed sections above them leave", gap);
     for (UIView *sub in list.subviews) {
         if ([sub isKindOfClass:UICollectionViewCell.class] && isBrowseCell(((UICollectionViewCell *)sub).contentView)) {
             shift((UICollectionViewCell *)sub);
@@ -125,7 +123,6 @@ void SGRSearchCloseGap(UICollectionView *list) {
     }
 }
 
-// After the pass that sized the cell: the list's attributes take the new height when that pass ends.
 static void measureSoon(void) {
     if (sg_measureQueued) return;
     sg_measureQueued = YES;
@@ -142,7 +139,7 @@ static void measureSoon(void) {
     if (!isBrowseCell(content)) return %orig;
     UICollectionViewLayoutAttributes *result = %orig;
 
-    UIView *root = content.subviews.firstObject.subviews.firstObject;
+    UIView *root = findCellRoot(content);
     SGRSearchKind kind = kindOf(root);
     BOOL collapsed = objc_getAssociatedObject(cell, &kCollapsedKey) != nil;
     if (kind == SGRSearchKindDrop) {
@@ -152,9 +149,7 @@ static void measureSoon(void) {
             sg_changes++;
             measureSoon();
         }
-        logOnce([@"dropped " stringByAppendingString:describe(root)]);
     } else if (kind == SGRSearchKindKeep && collapsed) {
-        // Cells are reused across kinds: one collapsed before holds a card now.
         expand(cell);
         sg_changes++;
         measureSoon();
@@ -168,7 +163,6 @@ static void measureSoon(void) {
     if (isBrowseCell(cell.contentView)) shift(cell);
 }
 
-// The cell's own passes may size the content to the cell again, and a cell laid out before the gap was known takes it here.
 - (void)layoutSubviews {
     %orig;
     UICollectionViewCell *cell = (UICollectionViewCell *)self;

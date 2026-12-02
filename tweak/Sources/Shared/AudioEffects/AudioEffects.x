@@ -17,7 +17,7 @@ enum { kScratchFrames = 4096 };
 // The switches of the effects, in the order they are set when everything is.
 static NSArray<NSString *> *effectSwitches(void) {
     return @[SGKeyDSPCompander, SGKeyDSPBass, SGKeyDSPEqualizer, SGKeyDSPGraphicEq, SGKeyDSPConvolver, SGKeyDSPDDC,
-             SGKeyDSPLiveprog, SGKeyDSPReverb, SGKeyDSPStereoWide, SGKeyDSPCrossfeed, SGKeyDSPTube];
+             SGKeyDSPLiveprog, SGKeyDSPReverb, SGKeyDSPStereoWide, SGKeyDSP8D, SGKeyDSPCrossfeed, SGKeyDSPTube];
 }
 
 #pragma mark - shared between the threads
@@ -33,6 +33,10 @@ static atomic_uint_fast64_t sg_skipped;        // renders whose buffers were not
 
 static os_unfair_lock sg_errorLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *sg_errors;
+
+SGDSPEngine *SGSharedDSPEngine(void) {
+    return atomic_load_explicit(&sg_engine, memory_order_acquire);
+}
 
 static void storeDouble(atomic_uint_fast64_t *slot, double value) {
     uint64_t bits;
@@ -133,7 +137,6 @@ static void processBuffer(SGDSPEngine *engine, AudioUnitRenderActionFlags *flags
     }
     if (loud) *flags &= ~kAudioUnitRenderAction_OutputIsSilence;
 }
-
 static OSStatus rendered(void *refCon, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *timestamp, UInt32 bus,
                          UInt32 frames, AudioBufferList *data) {
     if (!(*flags & kAudioUnitRenderAction_PostRender) || bus != 0 || !data || !data->mNumberBuffers || !frames) return noErr;
@@ -206,7 +209,7 @@ static NSString *effectName(NSString *effect) {
     NSDictionary<NSString *, NSString *> *names = @{
         SGKeyDSPCompander: @"compander", SGKeyDSPBass: @"bass boost", SGKeyDSPEqualizer: @"equalizer", SGKeyDSPGraphicEq: @"graphic EQ",
         SGKeyDSPConvolver: @"convolver", SGKeyDSPDDC: @"DDC", SGKeyDSPLiveprog: @"Liveprog", SGKeyDSPReverb: @"reverb",
-        SGKeyDSPStereoWide: @"stereo widening", SGKeyDSPCrossfeed: @"crossfeed", SGKeyDSPTube: @"analog modelling",
+        SGKeyDSPStereoWide: @"stereo widening", SGKeyDSP8D: @"8D audio", SGKeyDSPCrossfeed: @"crossfeed", SGKeyDSPTube: @"analog modelling",
     };
     return names[effect] ?: effect;
 }
@@ -342,6 +345,16 @@ static void applyEffect(SGDSPEngine *engine, NSString *effect) {
         double level = SGDSPNumber(SGKeyDSPStereoWideLevel);
         SGDSPEngineSetStereoWide(engine, on, level);
         what = [NSString stringWithFormat:@"stereo widening %@, %.0f%%", onOff(on), level];
+    } else if ([effect isEqualToString:SGKeyDSP8D]) {
+        double speed = SGDSPNumber(SGKeyDSP8DSpeed);
+        double depth = SGDSPNumber(SGKeyDSP8DDepth);
+        NSArray<NSString *> *patterns = @[@"Circular orbit", @"Pendulum sweep", @"Wide stage"];
+        NSString *patternText = choice(patterns, SGKeyDSP8DPattern);
+        int patternIdx = (int)lround(SGDSPNumber(SGKeyDSP8DPattern));
+        float pan = on ? (float)(depth * (patternIdx == 1 ? -1.0 : 1.0)) : 0.0f;
+        SGDSPEngineSet8DPan(engine, on ? true : false, pan);
+        what = [NSString stringWithFormat:@"8D audio %@, %.2f Hz, depth %.0f%%, %@",
+                onOff(on), speed, depth * 100.0, patternText];
     } else if ([effect isEqualToString:SGKeyDSPCrossfeed]) {
         SGDSPEngineSetCrossfeed(engine, on, (int)SGDSPNumber(SGKeyDSPCrossfeedMode));
         what = [NSString stringWithFormat:@"crossfeed %@, %@", onOff(on), choice(SGDSPCrossfeedModeNames(), SGKeyDSPCrossfeedMode)];
@@ -411,6 +424,8 @@ static void setTending(BOOL on) {
 
 static BOOL applyMaster(void) {
     if (!SGDSPSwitch(SGKeyDSP)) {
+        SGDSPEngine *engine = atomic_load_explicit(&sg_engine, memory_order_acquire);
+        if (engine) SGDSPEngineSet8DPan(engine, false, 0.0f);
         setTending(NO);
         if (atomic_exchange(&sg_running, false)) SGLog(@"dsp: off, Spotify's sound passes as it is");
         return NO;
@@ -487,7 +502,6 @@ void SGDSPApply(NSString *effect) {
 }
 
 #pragma mark - what the page shows
-
 NSString *SGDSPStatus(void) {
     if (!SGDSPSwitch(SGKeyDSP)) return @"Off";
     if (atomic_load(&sg_outputState) == SGOutputUnsupported) return @"Spotify's output is in a format the engine does not take";

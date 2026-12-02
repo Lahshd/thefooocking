@@ -27,6 +27,7 @@
 #import "Redesigned/Kit/SGRKit.h"
 #import "Shared/Player/SpeedPitch.h"
 #import "ContextMenu.h"
+#import "Redesigned/Kit/SGElementInspector.h"
 
 // After a pick of Spotify's, how long its sheet has to start going, or to push a page of its own (which shows
 // it at once), before it is taken to have stayed up for some other reason and is shown.
@@ -830,20 +831,55 @@ static NSString *storedKey(NSString *kind) {
     [table layoutIfNeeded];
     _table = table;
     NSMutableArray<NSArray<SGRSheetRow *> *> *groups = [NSMutableArray array];
+    
+    // NEW: Set to keep track of what we've already added to prevent duplicates
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+
     NSArray<SGRSheetRow *> *header = [self modRows:modRowsIn(table.tableHeaderView)];
-    if (header.count) [groups addObject:header];
+    if (header.count) {
+        for (SGRSheetRow *row in header) {
+            if (row.title.length) {
+                NSString *key = [NSString stringWithFormat:@"%@|%@", row.title, row.subtitle ?: @""];
+                [seenKeys addObject:key];
+            }
+        }
+        [groups addObject:header];
+    }
+    
     NSUInteger read = 0;
     for (NSInteger section = 0; section < table.numberOfSections; section++) {
         NSMutableArray<SGRSheetRow *> *rows = [NSMutableArray array];
         for (NSInteger index = 0; index < [table numberOfRowsInSection:section]; index++) {
             SGRSheetRow *row = [self rowAt:[NSIndexPath indexPathForRow:index inSection:section] inTable:table];
-            if (row) [rows addObject:row];
+            if (row) {
+                // NEW: Check for duplicates before adding
+                NSString *key = [NSString stringWithFormat:@"%@|%@", row.title ?: @"", row.subtitle ?: @""];
+                if (row.title.length && [seenKeys containsObject:key]) {
+                    SGLog(@"system menu: skipped duplicate row %@", row.title);
+                    continue;
+                }
+                if (row.title.length) [seenKeys addObject:key];
+                
+                [rows addObject:row];
+            }
         }
         read += rows.count;
         if (rows.count) [groups addObject:rows];
     }
+    
     NSArray<SGRSheetRow *> *footer = [self modRows:modRowsIn(table.tableFooterView)];
-    if (footer.count) [groups addObject:footer];
+    if (footer.count) {
+        NSMutableArray<SGRSheetRow *> *uniqueFooter = [NSMutableArray array];
+        for (SGRSheetRow *row in footer) {
+            NSString *key = [NSString stringWithFormat:@"%@|%@", row.title ?: @"", row.subtitle ?: @""];
+            if (row.title.length && ![seenKeys containsObject:key]) {
+                [seenKeys addObject:key];
+                [uniqueFooter addObject:row];
+            }
+        }
+        if (uniqueFooter.count) [groups addObject:uniqueFooter];
+    }
+    
     _groups = groups;
     CFTimeInterval now = CACurrentMediaTime(), from = self.touchedAt ?: self.takenAt;
     SGLog(@"system menu: %lu of Spotify's rows and %lu of the mod's read in %.0f ms, %.2f s after the %@", (unsigned long)read,
@@ -1349,6 +1385,15 @@ static void openWhenUp(SGRMenuSession *session, UIViewController *sheet, int tri
     %orig;
     SGRMenuSession *session = sessionFor((UIViewController *)self, NO);
     if (session && !session.opened) [session open];
+}
+%end
+
+%hook UIWindow
+- (void)motionEnded:(UIEventSubtype)motion withEvent:(UIEvent *)event {
+    %orig;
+    if (motion == UIEventSubtypeMotionShake) {
+        SGToggleElementInspector();
+    }
 }
 %end
 

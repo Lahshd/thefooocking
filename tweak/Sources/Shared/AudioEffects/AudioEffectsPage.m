@@ -105,6 +105,11 @@ static NSArray<SGDSPEffect *> *effects(void) {
     // Stored as 0 to 100 around 50, shown as the side's level, 100% leaving it as it is.
     SGDSPRow *width = slider(@"Width", SGKeyDSPStereoWideLevel, @"%");
     width.scale = 2;
+
+    SGDSPRow *eightDSpeed = slider(@"Rotation speed", SGKeyDSP8DSpeed, @" Hz");
+    SGDSPRow *eightDDepth = slider(@"Spatial depth", SGKeyDSP8DDepth, @"%");
+    eightDDepth.scale = 100;
+
     return @[
         effect(nil, @"Output control", @"Gain and limiter, always on", @"speaker.wave.2", @[
             slider(@"Post gain", SGKeyDSPPostGain, @" dB"),
@@ -139,6 +144,11 @@ static NSArray<SGDSPEffect *> *effects(void) {
         ]),
         effect(SGKeyDSPStereoWide, @"Stereo widening", @"A wider or narrower stereo image", @"arrow.left.and.right", @[
             width,
+        ]),
+        effect(SGKeyDSP8D, @"8D audio", @"Moving spatial stereo around your head", @"arrow.triangle.2.circlepath", @[
+            eightDSpeed,
+            eightDDepth,
+            choice(@"Motion pattern", SGKeyDSP8DPattern, @[@"Circular orbit", @"Pendulum sweep", @"Wide stage"]),
         ]),
         effect(SGKeyDSPCrossfeed, @"Crossfeed", @"Softer stereo on headphones", @"ear", @[
             choice(@"Preset", SGKeyDSPCrossfeedMode, SGDSPCrossfeedModeNames()),

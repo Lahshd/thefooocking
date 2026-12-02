@@ -27,17 +27,35 @@ static const CGFloat kMinTouch = 44, kPressAlpha = 0.5, kPressScale = 0.9, kDisa
 }
 
 - (void)setSymbol:(NSString *)symbol animated:(BOOL)animated {
-    if (!symbol || [symbol isEqualToString:_symbol]) return;
-    _symbol = [symbol copy];
+    [self setSymbol:symbol animated:animated force:NO];
+}
+
+- (void)setSymbol:(NSString *)symbol animated:(BOOL)animated force:(BOOL)force {
+    if (!symbol) return;
     UIImage *image = [UIImage systemImageNamed:symbol];
+    if (!image) return;
+    if (!force && [symbol isEqualToString:_symbol] && self.image) return;
+
+    _symbol = [symbol copy];
+    CGPoint previousCenter = self.center;
+    BOOL hadCenter = !CGPointEqualToPoint(previousCenter, CGPointZero);
+
     if (@available(iOS 17.0, *)) {
-        if (animated && image && self.window && !SGRReduceMotion()) {
-            // Twice UIKit's pace: a control's glyph answers a tap, and the default replace lingers.
+        if (!force && animated && self.window && !SGRReduceMotion()) {
             [self setSymbolImage:image withContentTransition:[NSSymbolReplaceContentTransition transition] options:[NSSymbolEffectOptions optionsWithSpeed:2]];
+            [self sizeToFit];
+            if (hadCenter && self.superview) {
+                self.center = CGPointMake(CGRectGetMidX(self.superview.bounds), CGRectGetMidY(self.superview.bounds));
+            }
             return;
         }
     }
+
     self.image = image;
+    [self sizeToFit];
+    if (hadCenter && self.superview) {
+        self.center = CGPointMake(CGRectGetMidX(self.superview.bounds), CGRectGetMidY(self.superview.bounds));
+    }
 }
 
 @end
@@ -69,7 +87,6 @@ static const CGFloat kMinTouch = 44, kPressAlpha = 0.5, kPressScale = 0.9, kDisa
     if (self.onTap) self.onTap();
 }
 
-// VoiceOver's double tap, which reaches a UIControl of one's own no other way.
 - (BOOL)accessibilityActivate {
     if (!self.enabled) return NO;
     [self tapped];
@@ -91,7 +108,6 @@ static const CGFloat kMinTouch = 44, kPressAlpha = 0.5, kPressScale = 0.9, kDisa
     _glyph.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
 }
 
-// However small the frame it is given, a touch 44pt around its centre counts.
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     CGRect bounds = self.bounds;
     CGFloat dx = MAX(0, (kMinTouch - bounds.size.width) / 2), dy = MAX(0, (kMinTouch - bounds.size.height) / 2);

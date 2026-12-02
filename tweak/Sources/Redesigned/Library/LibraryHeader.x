@@ -1,3 +1,4 @@
+#import <dlfcn.h>
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
 #import "Library.h"
@@ -8,6 +9,18 @@ static const CGFloat kRowInset = 8;
 static char kTitleKey, kRowWatchedKey;
 static char kRecentsKey, kSearchKey, kPlusKey, kHeaderTitleKey;
 static char kBackKey, kMenuKey, kFolderPlusKey, kPlayKey, kPauseKey, kFolderTitleKey;
+
+static UIColor *sgrActiveGreenColor(void) {
+    const char *names[] = {"SGGreen", "SGRGreen", "SGRAccent"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        void *sym = dlsym(RTLD_DEFAULT, names[i]);
+        if (sym) {
+            UIColor *color = ((UIColor *(*)(void))sym)();
+            if (color) return color;
+        }
+    }
+    return [UIColor systemGreenColor];
+}
 
 static void vanish(UIView *view) {
     if (!view) return;
@@ -25,6 +38,72 @@ static UIView *childNamed(UIView *host, NSString *marker) {
 
 void SGRLibraryClearScrim(UIView *header) {
     vanish(childNamed(header, @"GradientView"));
+}
+
+#pragma mark - filter pills
+
+static BOOL isFilterPillSelected(UIView *view) {
+    if ([view isKindOfClass:UIControl.class] && ((UIControl *)view).isSelected) return YES;
+
+    __block BOOL childSelected = NO;
+    SGForEachView(view, ^(UIView *sub) {
+        if (childSelected) return;
+        if ([sub isKindOfClass:UIControl.class] && ((UIControl *)sub).isSelected) {
+            childSelected = YES;
+        }
+    });
+    if (childSelected) return YES;
+
+    UIColor *bg = view.backgroundColor ?: [UIColor colorWithCGColor:view.layer.backgroundColor];
+    if (!bg) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([bg getRed:&r green:&g blue:&b alpha:&a] && a > 0.1) {
+        return g > 0.55 && g > r * 1.4 && g > b * 1.4;
+    }
+    return NO;
+}
+
+static void styleFilterPillView(UIView *pill) {
+    if (!pill || pill.bounds.size.width < 12 || pill.bounds.size.height < 12) return;
+    BOOL selected = isFilterPillSelected(pill);
+    UIColor *activeFill = sgrActiveGreenColor();
+    UIColor *inactiveFill = [UIColor colorWithWhite:1.0 alpha:0.12];
+    UIColor *fill = selected ? activeFill : inactiveFill;
+
+    pill.backgroundColor = fill;
+    pill.layer.backgroundColor = fill.CGColor;
+    pill.layer.cornerRadius = MIN(17, CGRectGetHeight(pill.bounds) * 0.5);
+    pill.layer.masksToBounds = YES;
+
+    UIColor *labelColor = selected ? UIColor.blackColor : SGRPrimary();
+    SGForEachView(pill, ^(UIView *sub) {
+        if ([sub isKindOfClass:UILabel.class]) {
+            ((UILabel *)sub).textColor = labelColor;
+        } else if ([sub isKindOfClass:UIButton.class]) {
+            UIButton *btn = (UIButton *)sub;
+            [btn setTitleColor:labelColor forState:UIControlStateNormal];
+            [btn setTitleColor:UIColor.blackColor forState:UIControlStateSelected];
+        }
+    });
+}
+
+static void styleLibraryFilterBar(UIView *header) {
+    UIView *filtersView = childNamed(header, @"YourLibraryHeaderContentFiltersView");
+    if (!filtersView || filtersView.hidden || filtersView.alpha <= 0.01) return;
+
+    SGForEachView(filtersView, ^(UIView *view) {
+        if (view == filtersView) return;
+        if (view.bounds.size.height >= 24 && view.bounds.size.height <= 44 &&
+            view.bounds.size.width >= 28 && view.bounds.size.width < filtersView.bounds.size.width * 0.65) {
+            __block BOOL hasLabel = NO;
+            SGForEachView(view, ^(UIView *child) {
+                if ([child isKindOfClass:UILabel.class] || [child isKindOfClass:UIButton.class]) {
+                    hasLabel = YES;
+                }
+            });
+            if (hasLabel) styleFilterPillView(view);
+        }
+    });
 }
 
 #pragma mark - the controls
@@ -58,6 +137,7 @@ static void watchRow(UIView *row, UIView *header, NSArray<UIView *> *(*place)(UI
     SGRObserveLayout(row, ^(UIView *view) {
         UIView *owner = weakHeader;
         if (!owner || ![view isDescendantOfView:owner]) return;
+        styleLibraryFilterBar(owner);
         // Once, the first time the row's pass finds a control away from where the page's pass left it.
         static BOOL logged;
         NSMutableArray<NSNumber *> *before = logged ? nil : [NSMutableArray array];
@@ -135,9 +215,20 @@ static NSArray<UIView *> *placeRoot(UIView *header) {
         if (!face && isFace(view) && view.bounds.size.width > 1) face = view;
     });
     if (face) [trailing addObject:face];
+
     CGFloat trailingEdge = trailing.count ? placeTrailing(header, trailing) : header.bounds.size.width - kRowInset;
-    CGRect rowFrame = SGFrameIn(trailing.firstObject ?: spotifyTitle, header);
-    CGFloat leading = face ? SGRSideMargin : MAX(SGRSideMargin, CGRectGetMinX(SGFrameIn(spotifyTitle, header)));
+    UIView *alignRef = trailing.firstObject ?: (face ?: spotifyTitle);
+    CGRect rowFrame = SGFrameIn(alignRef, header);
+
+    CGFloat leading = MAX(SGRSideMargin, CGRectGetMinX(SGFrameIn(spotifyTitle, header)));
+    if (face) {
+        CGRect faceFrame = SGFrameIn(face, header);
+        // If the avatar is on the left side of the header, keep the title clear of its right edge.
+        if (CGRectGetMidX(faceFrame) < CGRectGetMidX(header.bounds)) {
+            leading = MAX(leading, CGRectGetMaxX(faceFrame) + SGRGrid);
+        }
+    }
+
     layoutTitle(header, spotifyTitle, leading, trailingEdge, CGRectGetMidY(rowFrame));
     for (UIView *control in trailing) watchRow(control.superview, header, placeRoot);
     return trailing;
@@ -170,6 +261,7 @@ static void layoutRoot(UIView *page) {
     SGRLibraryClearScrim(header);
 
     NSArray<UIView *> *trailing = placeRoot(header);
+    styleLibraryFilterBar(header);
     if (!trailing.count) return;
 
     UIView *face = isFace(trailing.lastObject) ? trailing.lastObject : nil;
@@ -189,6 +281,7 @@ static void layoutFolder(UIView *page) {
     SGRLibraryClearScrim(header);
 
     NSArray<UIView *> *placed = placeFolder(header);
+    styleLibraryFilterBar(header);
     if (!placed.count) return;
 
     UIView *back = SGRFindByIdentifier(header, @"YourLibraryFolderHeader.back", &kBackKey);

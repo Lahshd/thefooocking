@@ -42,6 +42,11 @@
 #define SGKeyDSPStereoWide              @"spotifyglass.dsp.wide"
 #define SGKeyDSPStereoWideLevel         @"spotifyglass.dsp.wide.level"          // percent, 50 leaving the width as it is
 
+#define SGKeyDSP8D                      @"spotifyglass.dsp.8d"
+#define SGKeyDSP8DSpeed                 @"spotifyglass.dsp.8d.speed"            // Hz / orbit rate
+#define SGKeyDSP8DDepth                 @"spotifyglass.dsp.8d.depth"            // 0.0 ... 1.0 stereo orbit depth
+#define SGKeyDSP8DPattern               @"spotifyglass.dsp.8d.pattern"          // 0 = Circular orbit, 1 = Pendulum sweep, 2 = Wide stage
+
 #define SGKeyDSPCrossfeed               @"spotifyglass.dsp.crossfeed"
 #define SGKeyDSPCrossfeedMode           @"spotifyglass.dsp.crossfeed.mode"      // SGDSPCrossfeedModeNames index
 
@@ -65,7 +70,6 @@ void SGDSPSetNumber(NSString *key, double value);
 void SGDSPSetReverbAmount(double amount);
 NSString *SGDSPString(NSString *key);
 void SGDSPSetString(NSString *key, NSString *value);
-
 // The equalizer's and the compander's gains as numbers (15 and 7 of them), from and to their keys.
 NSArray<NSNumber *> *SGDSPGains(NSString *key);
 void SGDSPSetGains(NSString *key, NSArray<NSNumber *> *gains);

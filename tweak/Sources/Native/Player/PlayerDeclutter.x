@@ -7,7 +7,9 @@ static __weak UIViewController *sg_infoUnit;
 
 #pragma mark - cards and sections
 
-static const struct { __unsafe_unretained NSString *marker, *key; } cards[] = {
+static const struct {
+    __unsafe_unretained NSString *marker, *key;
+} cards[] = {
     {@"Lyrics_CardElementImpl", SGHideLyricsCard},
     {@"CreatorBiography", SGHideAboutArtist},
     {@"VideoRecommendations", SGHideRelatedVideos},
@@ -30,7 +32,6 @@ static NSString *classNamesIn(UIView *cell) {
 }
 
 static NSString *hiddenKeyFor(UICollectionViewCell *cell) {
-    // A cell inside another card's list: the outer card decides.
     for (UIView *v = cell.superview; v; v = v.superview) {
         if ([v isKindOfClass:cell.class]) return nil;
     }
@@ -50,8 +51,6 @@ static NSString *hiddenKeyFor(UICollectionViewCell *cell) {
     if (!key) return result;
     result.size = CGSizeMake(result.size.width, 0);
     ((UIView *)self).clipsToBounds = YES;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ SGLog(@"collapsed the first card, %@", key); });
     return result;
 }
 %end
@@ -65,14 +64,23 @@ static BOOL vanish(UIView *view) {
     return YES;
 }
 
-// Re-layout once something went invisible, so the glass panes of Player.x follow.
 static void finish(UIViewController *unit, BOOL changed) {
     if (changed) [unit.viewIfLoaded setNeedsLayout];
+}
+
+static BOOL isDJSessionActive(void) {
+    SPTPlayerState *state = SGPlayerState();
+    NSString *contextURI = [state.contextURI isKindOfClass:NSString.class] ? state.contextURI : @"";
+    if ([contextURI.lowercaseString containsString:@"dj"]) return YES;
+    NSDictionary *meta = [state.track.metadata isKindOfClass:NSDictionary.class] ? state.track.metadata : nil;
+    NSString *source = [meta[@"context_uri"] isKindOfClass:NSString.class] ? meta[@"context_uri"] : @"";
+    return [source.lowercaseString containsString:@"dj"];
 }
 
 %hook _TtC20NowPlaying_ModesImpl28PlaybackControlsElementsUnit
 - (void)viewDidLayoutSubviews {
     %orig;
+    if (isDJSessionActive()) return;
     NSArray<UIView *> *items = SGRowIn(((UIViewController *)self).viewIfLoaded).arrangedSubviews;
     if (items.count != 5 || !SGHasClass(items[2], @"PlayButton")) return;
     BOOL changed = NO;
@@ -85,6 +93,7 @@ static void finish(UIViewController *unit, BOOL changed) {
 %hook _TtC20NowPlaying_ModesImpl18FooterElementsUnit
 - (void)viewDidLayoutSubviews {
     %orig;
+    if (isDJSessionActive()) return;
     BOOL changed = NO;
     for (UIView *item in SGRowIn(((UIViewController *)self).viewIfLoaded).arrangedSubviews) {
         if (item.hidden || item.bounds.size.width < 20) continue;
@@ -104,7 +113,7 @@ static void finish(UIViewController *unit, BOOL changed) {
 - (void)viewDidLayoutSubviews {
     %orig;
     sg_infoUnit = (UIViewController *)self;
-    if (!SGHidden(SGHideAddTo)) return;
+    if (isDJSessionActive() || !SGHidden(SGHideAddTo)) return;
     BOOL changed = NO;
     for (UIView *item in SGRowIn(((UIViewController *)self).viewIfLoaded).arrangedSubviews) {
         if (SGHasClass(item, @"AddToButton")) changed |= vanish(item);
@@ -115,17 +124,16 @@ static void finish(UIViewController *unit, BOOL changed) {
 
 %hook _TtC22Lyrics_NPVContainerKit19LyricsContainerView
 - (void)setHidden:(BOOL)hidden {
-    %orig(SGHidden(SGHideLyricsInline) ? YES : hidden);
+    %orig((SGHidden(SGHideLyricsInline) && !isDJSessionActive()) ? YES : hidden);
 }
 - (void)didMoveToWindow {
     %orig;
-    if (SGHidden(SGHideLyricsInline)) ((UIView *)self).hidden = YES;
+    if (SGHidden(SGHideLyricsInline) && !isDJSessionActive()) ((UIView *)self).hidden = YES;
 }
 %end
 
 void SGSetPlayerLyricsOnly(BOOL on) {
-    for (NSString *key in @[SGHideAboutArtist, SGHideRelatedVideos, SGHideSongDNA, SGHideLiveEvents,
-                            SGHideExploreArtist, SGHideCredits, SGHideMerch, SGHideRecommendations]) {
+    for (NSString *key in @[SGHideAboutArtist, SGHideRelatedVideos, SGHideSongDNA, SGHideLiveEvents, SGHideExploreArtist, SGHideCredits, SGHideMerch, SGHideRecommendations]) {
         SGSetEnabled(key, on);
     }
 }

@@ -13,8 +13,12 @@ static BOOL backdropOn(void) {
 #pragma mark - glass behind the header buttons
 
 static void glassBehindRoundButtons(UIViewController *unit) {
-    if (!SGFlag(SGKeyPlayer, NO)) return;
     UIView *host = unit.viewIfLoaded;
+    if (!host) return;
+    if (!SGFlag(SGKeyPlayer, NO)) {
+        SGHideGlassFrom(host, 0);
+        return;
+    }
     UIStackView *row = SGRowIn(host);
     if (!row) return;
     [row layoutIfNeeded];
@@ -47,23 +51,45 @@ static UIImage *sg_cover;       // the cover the backdrop stands on, compared by
 static UIImage *sg_coverSmall;
 static __weak UIImageView *sg_coverView;
 
-static void showCover(UIImage *cover) {
-    if (!cover || cover == sg_cover) return;
-    sg_cover = cover;
-    sg_coverSmall = SGBackdropSample(cover);
-    UIImageView *view = sg_coverView;
-    if (!view) return;
+static void applyCoverToView(UIImageView *view, BOOL animated) {
+    if (!view || !sg_coverSmall) return;
+    if (view.image == sg_coverSmall && view.alpha >= 0.99 && !view.hidden) return;
+    view.hidden = NO;
+    view.alpha = 1.0;
+    if (!animated) {
+        view.image = sg_coverSmall;
+        return;
+    }
     [UIView transitionWithView:view duration:0.3 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
         view.image = sg_coverSmall;
     } completion:nil];
 }
 
+static void showCover(UIImage *cover) {
+    UIImageView *view = sg_coverView;
+    if (!cover) {
+        // Keep the last known cover visible when queue/transitions clear or move cells
+        if (view && sg_coverSmall) applyCoverToView(view, NO);
+        return;
+    }
+    if (cover == sg_cover && sg_coverSmall) {
+        if (view) applyCoverToView(view, NO);
+        return;
+    }
+    sg_cover = cover;
+    UIImage *sampled = SGBackdropSample(cover);
+    if (sampled) sg_coverSmall = sampled;
+    if (view) applyCoverToView(view, YES);
+}
+
 static UIImage *coverInFront(UIScrollView *list) {
+    if (!list || list.bounds.size.width <= 0) return nil;
     CGFloat middle = list.contentOffset.x + list.bounds.size.width / 2;
     __block UIImage *cover = nil;
     // The cover is 354pt across, the glyph standing in for a missing one 64pt.
     __block CGFloat widest = 200;
     for (UIView *cell in list.subviews) {
+        if (cell.hidden || cell.alpha < 0.01) continue;
         if (middle < CGRectGetMinX(cell.frame) || middle > CGRectGetMaxX(cell.frame)) continue;
         SGForEachView(cell, ^(UIView *view) {
             UIImageView *image = (UIImageView *)view;
@@ -77,11 +103,21 @@ static UIImage *coverInFront(UIScrollView *list) {
 
 static UIView *backdropIn(UIView *plane) {
     UIView *backdrop = objc_getAssociatedObject(plane, &kBackdropKey);
-    if (backdrop) return backdrop;
+    if (backdrop) {
+        backdrop.frame = plane.bounds;
+        UIImageView *existingCover = SGBackdropImageView(backdrop);
+        if (existingCover) {
+            sg_coverView = existingCover;
+            if (sg_coverSmall) applyCoverToView(existingCover, NO);
+        }
+        return backdrop;
+    }
 
     backdrop = SGBackdropMake(plane.bounds, SGFlag(SGKeyAmoled, NO) ? 1 : 0.94);
     UIImageView *cover = SGBackdropImageView(backdrop);
     cover.image = sg_coverSmall;
+    cover.hidden = NO;
+    cover.alpha = 1.0;
     sg_coverView = cover;
 
     objc_setAssociatedObject(plane, &kBackdropKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -100,7 +136,10 @@ static UIView *backdropIn(UIView *plane) {
         if (sub != backdrop) SGStripBackgrounds(sub);
     }
     plane.layer.backgroundColor = NULL;
+    backdrop.hidden = NO;
+    backdrop.alpha = 1.0;
     if (backdrop.superview != plane) [plane insertSubview:backdrop atIndex:0];
+    if (sg_coverView && sg_coverSmall) applyCoverToView(sg_coverView, NO);
 }
 %end
 
@@ -123,10 +162,14 @@ static UIView *backdropIn(UIView *plane) {
     if (size.width < 200) return;
     SGForEachView(tilt, ^(UIView *view) {
         if (view == tilt || !CGSizeEqualToSize(view.bounds.size, size)) return;
+        view.hidden = NO;
+        view.alpha = 1.0;
         view.layer.cornerRadius = kArtRadius;
         view.layer.cornerCurve = kCACornerCurveContinuous;
         view.clipsToBounds = YES;
     });
+    tilt.hidden = NO;
+    tilt.alpha = 1.0;
     tilt.layer.shadowColor = UIColor.blackColor.CGColor;
     tilt.layer.shadowOpacity = 0.45;
     tilt.layer.shadowRadius = 32;

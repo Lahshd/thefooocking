@@ -1,3 +1,5 @@
+#import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #import "Core/SGCore.h"
 #import "Settings/SGPage.h"
 #import "Settings/SGPageStyle.h"
@@ -9,6 +11,7 @@
 #import "Redesigned/Album/Album.h"
 #import "Redesigned/Artist/Artist.h"
 #import "Redesigned/Lyrics/Sing.h"
+#import "Redesigned/ImmersiveUI/SGRImmersiveUIPageViewController.h"
 #import "Shared/Sing/SGSingModel.h"
 #import "Shared/Flags/Flags.h"
 #import "Shared/AudioEffects/AudioEffectsPage.h"
@@ -236,6 +239,7 @@ static UIViewController *modSettingsPage(void) {
     autoMix.refreshOn = SGAutoMixStatusDidChangeNotification;
     NSMutableArray<SGModRow *> *parts = [NSMutableArray arrayWithArray:@[
         pageRow(@"Appearance", @"paintpalette", ^UIViewController *{ return SGAppearanceSettingsPage(); }),
+        pageRow(@"Immersive UI", @"sparkles.rectangle.stack", ^UIViewController *{ return [SGRImmersiveUIPageViewController new]; }),
         pageRow(@"Navbar", @"dock.rectangle", ^UIViewController *{ return SGNavbarPage(); }),
         pageRow(@"Player", @"play.circle", ^UIViewController *{ return SGPlayerSettingsPage(); }),
         pageRow(@"Lyrics", @"quote.bubble", ^UIViewController *{ return SGLyricsSettingsPage(); }),
@@ -343,7 +347,6 @@ static UINavigationController *navigationIn(UIViewController *page) {
     }
     SGShowPage(owner, modSettingsPage());
 }
-
 @end
 
 // The tab bar's controller holds no stack itself; the selected tab's sits among its parent's children.
@@ -421,12 +424,8 @@ static BOOL isSettingsRoot(UIViewController *list) {
 %end
 
 static UIColor *planBadgeColor(void) {
-    if (!SGRedesignedUI()) return SGGreen();
-    NSInteger rgb = SGInt(@"spotifyglass.redesign.accent", 0x37F200);
-    if (rgb < 0 || rgb > 0xFFFFFF) return SGGreen();
-    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
-                           green:((rgb >> 8) & 0xFF) / 255.0
-                            blue:(rgb & 0xFF) / 255.0 alpha:1];
+    UIColor *base = SGGreen() ?: [UIColor systemGreenColor];
+    return [base colorWithAlphaComponent:1.0];
 }
 
 static __weak UIView *sg_drawerRoot;
@@ -434,52 +433,91 @@ static char kPlanBadgeLabelKey;
 
 static NSString *sidebarBadgeText(void) {
     NSString *text = [NSUserDefaults.standardUserDefaults stringForKey:SGKeySidebarBadgeText];
-    return text.length ? text : @"Taurus";
+    return text.length ? text : @"Taurus 2";
 }
 
 static BOOL isSidebarBadgeText(NSString *text) {
+    if (!text.length) return NO;
     return [text isEqualToString:@"Spotify Free"] || [text isEqualToString:@"Taurine"]
-        || [text isEqualToString:@"Taurus"] || [text isEqualToString:sidebarBadgeText()];
-}
-
-static BOOL isDrawerBadgeLabel(UILabel *label) {
-    for (UIView *view = label; view; view = view.superview) {
-        if (view == sg_drawerRoot ||
-            [NSStringFromClass(view.class) containsString:@"SideDrawerListCollectionView"]) return YES;
-    }
-    return NO;
+        || [text isEqualToString:@"Taurus"] || [text isEqualToString:@"Taurus 2"]
+        || [text isEqualToString:sidebarBadgeText()];
 }
 
 static BOOL isPlanBadgeLabel(UILabel *label) {
+    if (!label) return NO;
     return objc_getAssociatedObject(label, &kPlanBadgeLabelKey) != nil || isSidebarBadgeText(label.text);
 }
 
+static void paintBadgePillContainer(UIView *pill, UIColor *solidGreen) {
+    if (!pill || !solidGreen) return;
+    pill.alpha = 1.0;
+    pill.layer.opacity = 1.0;
+    pill.backgroundColor = solidGreen;
+    pill.layer.backgroundColor = solidGreen.CGColor;
+    if (CGRectGetHeight(pill.bounds) > 0) {
+        pill.layer.cornerRadius = CGRectGetHeight(pill.bounds) * 0.5;
+        pill.layer.cornerCurve = kCACornerCurveContinuous;
+        pill.layer.masksToBounds = YES;
+    }
+    if ([pill respondsToSelector:@selector(setEffect:)]) {
+        [(UIVisualEffectView *)pill setEffect:nil];
+    }
+    for (CALayer *sublayer in pill.layer.sublayers) {
+        if ([sublayer isKindOfClass:CAGradientLayer.class] || sublayer.backgroundColor != NULL) {
+            sublayer.backgroundColor = solidGreen.CGColor;
+        }
+    }
+}
+
 static void stylePlanBadgeLabel(UILabel *label) {
-    UIColor *color = planBadgeColor();
-    CGFloat red = 0, green = 0, blue = 0, alpha = 0;
-    [color getRed:&red green:&green blue:&blue alpha:&alpha];
-    NSString *text = sidebarBadgeText();
-    if (![label.text isEqualToString:text]) label.text = text;
-    label.textColor = (0.2126 * red + 0.7152 * green + 0.0722 * blue) > 0.55 ? UIColor.blackColor : UIColor.whiteColor;
-    label.backgroundColor = color;
-    label.layer.backgroundColor = color.CGColor;
-    label.layer.cornerRadius = MIN(8, CGRectGetHeight(label.bounds) / 2);
-    label.clipsToBounds = YES;
+    if (!label) return;
+    UIColor *solidGreen = planBadgeColor();
+    UIColor *fgColor = UIColor.blackColor;
+
+    NSString *targetText = sidebarBadgeText();
+    if (![label.text isEqualToString:targetText]) {
+        label.text = targetText;
+    }
+
+    label.alpha = 1.0;
+    label.layer.opacity = 1.0;
+    label.textColor = fgColor;
+    label.backgroundColor = solidGreen;
+    label.layer.backgroundColor = solidGreen.CGColor;
+    if (CGRectGetHeight(label.bounds) > 0) {
+        label.layer.cornerRadius = MIN(10, CGRectGetHeight(label.bounds) * 0.5);
+        label.layer.cornerCurve = kCACornerCurveContinuous;
+        label.clipsToBounds = YES;
+    }
     objc_setAssociatedObject(label, &kPlanBadgeLabelKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    CGRect labelBounds = label.bounds;
-    for (UIView *badge = label.superview; badge && badge != sg_drawerRoot; badge = badge.superview) {
-        CGRect labelFrame = [label convertRect:labelBounds toView:badge];
-        if (badge.bounds.size.width > CGRectGetWidth(labelFrame) + 80 ||
-            badge.bounds.size.height > CGRectGetHeight(labelFrame) + 32) break;
-        badge.backgroundColor = color;
-        badge.layer.backgroundColor = color.CGColor;
-        badge.layer.cornerRadius = MIN(8, CGRectGetHeight(badge.bounds) / 2);
-        badge.layer.masksToBounds = YES;
+    // Walk up several levels to catch the badge/pill wrapper view (not just label.superview)
+    // and paint it solid green so no dark/gray or tinted pill remains behind "Taurus 2".
+    UIView *ancestor = label.superview;
+    for (NSInteger depth = 0; depth < 5 && ancestor; depth++) {
+        if ([ancestor isKindOfClass:UICollectionViewCell.class] ||
+            [ancestor isKindOfClass:UITableViewCell.class] ||
+            [ancestor isKindOfClass:UICollectionView.class] ||
+            [ancestor isKindOfClass:UITableView.class]) {
+            break;
+        }
+        CGSize sz = ancestor.bounds.size;
+        if (sz.width > 0 && sz.width <= 240 && sz.height > 0 && sz.height <= 56) {
+            paintBadgePillContainer(ancestor, solidGreen);
+            for (UIView *sib in ancestor.subviews) {
+                if (sib == label || [sib isKindOfClass:UILabel.class]) continue;
+                CGSize ssz = sib.bounds.size;
+                if (ssz.width > 0 && ssz.width <= 240 && ssz.height > 0 && ssz.height <= 56) {
+                    paintBadgePillContainer(sib, solidGreen);
+                }
+            }
+        }
+        ancestor = ancestor.superview;
     }
 }
 
 static void updatePlanBadge(UIView *root) {
+    if (!root) return;
     SGForEachView(root, ^(UIView *view) {
         if (![view isKindOfClass:UILabel.class]) return;
         UILabel *label = (UILabel *)view;
@@ -491,10 +529,15 @@ static void updatePlanBadge(UIView *root) {
 %hook UILabel
 - (void)setText:(NSString *)text {
     %orig;
-    if (![text isEqualToString:@"Spotify Free"] && ![text isEqualToString:@"Taurine"] &&
-        ![text isEqualToString:@"Taurus"]) return;
-    if (!isDrawerBadgeLabel(self)) return;
+    if (!isSidebarBadgeText(text)) return;
     stylePlanBadgeLabel(self);
+}
+
+- (void)layoutSubviews {
+    %orig;
+    if (isPlanBadgeLabel(self)) {
+        stylePlanBadgeLabel(self);
+    }
 }
 %end
 

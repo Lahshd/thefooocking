@@ -47,7 +47,7 @@ static NSDictionary<NSString *, NSString *> *stringDefaults(void) {
 // The switches of the effects, each the prefix of its own keys' names.
 static NSArray<NSString *> *effectSwitches(void) {
     return @[SGKeyDSPCompander, SGKeyDSPBass, SGKeyDSPEqualizer, SGKeyDSPGraphicEq, SGKeyDSPConvolver, SGKeyDSPDDC,
-             SGKeyDSPLiveprog, SGKeyDSPReverb, SGKeyDSPStereoWide, SGKeyDSPCrossfeed, SGKeyDSPTube];
+             SGKeyDSPLiveprog, SGKeyDSPReverb, SGKeyDSPStereoWide, SGKeyDSPCrossfeed, SGKeyDSPTube, SGKeyDSP8D];
 }
 
 NSString *SGDSPEffectOf(NSString *key) {
@@ -79,7 +79,9 @@ void SGDSPSetSwitch(NSString *key, BOOL on) {
         [store() setDouble:SGDSPRangeFor(SGKeyDSPReverbAmount).max forKey:SGKeyDSPReverbAmount];
     }
     SGSetEnabled(key, on);
-    SGDSPApply(SGDSPEffectOf(key));
+    if (![key isEqualToString:SGKeyDSP8D]) {
+        SGDSPApply(SGDSPEffectOf(key));
+    }
 }
 
 double SGDSPNumber(NSString *key) {
@@ -151,7 +153,9 @@ void SGDSPResetAll(void) {
     for (NSString *key in stringDefaults()) [store() removeObjectForKey:key];
     for (NSString *effect in effectSwitches()) [store() removeObjectForKey:effect];
     SGDSPApply(SGKeyDSP);
-    for (NSString *effect in effectSwitches()) SGDSPApply(effect);
+    for (NSString *effect in effectSwitches()) {
+        if (![effect isEqualToString:SGKeyDSP8D]) SGDSPApply(effect);
+    }
 }
 
 #pragma mark - lists

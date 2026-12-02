@@ -7,10 +7,8 @@
 const CGFloat SGRHeaderInfoBottom = 14;
 const CGFloat SGRHeaderInfoTitleRise = 56;
 
-// The text kSide in from the edges; Play at least kPlayWidth wide, the Music app's; the gaps between.
 static const CGFloat kSide = 20, kPlayWidth = 148, kRowSpacing = 16, kRowAbove = 16, kAboutAbove = 14;
 static const CGFloat kLogoWidthShare = 0.8, kLogoMaxHeight = 64;
-// The card under the row: the gap above it and the widest it goes.
 static const CGFloat kCardAbove = 20, kCardMaxWidth = 440;
 
 static UILabel *infoLabel(UIView *parent, UIFont *font, UIColor *color, NSInteger lines, NSTextAlignment alignment) {
@@ -43,6 +41,7 @@ static BOOL setText(UILabel *label, NSString *text) {
     SGRMirrorButton *_albumDownload;
     __weak UIView *_creatorLink;
     NSUInteger _playerRefreshGeneration;
+    BOOL _pendingLayoutAfterScroll;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -70,12 +69,47 @@ static BOOL setText(UILabel *label, NSString *text) {
     }
     SGAddPlayerStateObserver(self);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidBecomeActive:)
-                                               name:UIApplicationDidBecomeActiveNotification object:nil];
+                                             name:UIApplicationDidBecomeActiveNotification object:nil];
     return self;
 }
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (BOOL)sgr_isEnclosingScrollActive {
+    UIView *view = self.superview;
+    while (view) {
+        if ([view isKindOfClass:UIScrollView.class]) {
+            UIScrollView *scroll = (UIScrollView *)view;
+            if (scroll.isTracking || scroll.isDragging || scroll.isDecelerating) {
+                return YES;
+            }
+        }
+        view = view.superview;
+    }
+    return NO;
+}
+
+- (void)sgr_requestLayout {
+    if ([self sgr_isEnclosingScrollActive]) {
+        _pendingLayoutAfterScroll = YES;
+        __weak SGRHeaderInfo *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            SGRHeaderInfo *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf->_pendingLayoutAfterScroll) return;
+            if ([strongSelf sgr_isEnclosingScrollActive]) {
+                [strongSelf sgr_requestLayout];
+                return;
+            }
+            strongSelf->_pendingLayoutAfterScroll = NO;
+            [strongSelf setNeedsLayout];
+        });
+        return;
+    }
+    _pendingLayoutAfterScroll = NO;
+    [self setNeedsLayout];
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -90,7 +124,7 @@ static BOOL setText(UILabel *label, NSString *text) {
     changed |= setText(_creator, creator);
     changed |= setText(_length, length);
     changed |= setText(_about, about);
-    if (changed) [self setNeedsLayout];
+    if (changed) [self sgr_requestLayout];
     return changed;
 }
 
@@ -111,7 +145,7 @@ static BOOL setText(UILabel *label, NSString *text) {
         _logo.image = image;
         _logo.hidden = NO;
     }
-    [self setNeedsLayout];
+    [self sgr_requestLayout];
     void (^fade)(void) = ^{
         self->_logo.alpha = image ? 1 : 0;
         self->_title.alpha = image ? 0 : 1;
@@ -127,7 +161,9 @@ static BOOL setText(UILabel *label, NSString *text) {
         return;
     }
     SGRAnimate(SGRMotionFade, fade, faded);
-    SGRAnimateLayout(self, ^{ [self layoutIfNeeded]; }, nil);
+    if (![self sgr_isEnclosingScrollActive]) {
+        SGRAnimateLayout(self, ^{ [self layoutIfNeeded]; }, nil);
+    }
 }
 
 - (CGFloat)sgr_gapAfter:(UILabel *)label {
@@ -156,13 +192,12 @@ static BOOL setText(UILabel *label, NSString *text) {
     SGRActivate(_creatorLink);
 }
 
-// The creator line takes a touch only where its text is; everything else of the view is the page's.
 - (UIView *)sgr_creatorHit:(CGPoint)point {
     if (!_creator.userInteractionEnabled || _creator.hidden) return nil;
     CGSize text = [_creator sizeThatFits:CGSizeMake(_creator.bounds.size.width, CGFLOAT_MAX)];
     CGRect frame = _creator.frame;
     CGRect word = CGRectInset(CGRectMake(round(CGRectGetMidX(frame) - text.width / 2), frame.origin.y,
-                                         MIN(text.width, frame.size.width), frame.size.height), -8, -6);
+                                        MIN(text.width, frame.size.width), frame.size.height), -8, -6);
     return CGRectContainsPoint(word, point) ? _creator : nil;
 }
 
@@ -195,7 +230,7 @@ static BOOL setText(UILabel *label, NSString *text) {
             SGRAnimate(SGRMotionFade, ^{ button.alpha = 1; }, nil);
         }
     }
-    if (changed) [self setNeedsLayout];
+    if (changed) [self sgr_requestLayout];
 }
 
 - (void)trailingStateChanged {
@@ -231,7 +266,7 @@ static BOOL setText(UILabel *label, NSString *text) {
 }
 
 - (void)showAlbumShuffle:(UIView *)shuffle play:(UIView *)play download:(UIView *)download
-                    add:(UIView *)add playColor:(UIColor *)playColor {
+                     add:(UIView *)add playColor:(UIColor *)playColor {
     if (!_albumControls) {
         _albumControls = [UIScrollView new];
         _albumControls.showsHorizontalScrollIndicator = NO;
@@ -255,7 +290,7 @@ static BOOL setText(UILabel *label, NSString *text) {
     BOOL hide = download == nil;
     if (_albumDownload.hidden != hide) {
         _albumDownload.hidden = hide;
-        [self setNeedsLayout];
+        [self sgr_requestLayout];
     }
 }
 
@@ -270,14 +305,13 @@ static BOOL setText(UILabel *label, NSString *text) {
             SGRAnimate(SGRMotionFade, ^{ card.alpha = 1; }, nil);
         }
     }
-    [self setNeedsLayout];
+    [self sgr_requestLayout];
 }
 
 - (CGFloat)cardWidthForWidth:(CGFloat)width {
     return MIN(MAX(0, width - 2 * kSide), kCardMaxWidth);
 }
 
-// The card with the gap above it, or 0 with none.
 - (CGFloat)cardBlockForWidth:(CGFloat)width {
     if (!_card) return 0;
     return kCardAbove + ceil([_card sizeThatFits:CGSizeMake([self cardWidthForWidth:width], CGFLOAT_MAX)].height);
@@ -337,8 +371,11 @@ static BOOL setText(UILabel *label, NSString *text) {
         CGSize size = CGSizeMake(MAX(0, x - 12), side);
         if (!CGSizeEqualToSize(_albumControls.contentSize, size)) _albumControls.contentSize = size;
         _albumControls.scrollEnabled = size.width > groupWidth + 0.5;
+        BOOL controlsActive = _albumControls.isTracking || _albumControls.isDragging || _albumControls.isDecelerating;
         CGFloat limit = MAX(0, size.width - groupWidth);
-        if (_albumControls.contentOffset.x > limit) _albumControls.contentOffset = CGPointMake(limit, 0);
+        if (!controlsActive && _albumControls.contentOffset.x > limit) {
+            _albumControls.contentOffset = CGPointMake(limit, 0);
+        }
     } else {
         CGFloat playWidth = MAX(kPlayWidth, [_play sgr_width]);
         CGRect play = CGRectMake(round((width - playWidth) / 2), y, playWidth, side);
